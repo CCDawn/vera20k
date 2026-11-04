@@ -3554,7 +3554,7 @@ impl SuperAi {
 
         // The defense persona observes before any battle branch can return
         // early: its reads never gate a command decision this milestone.
-        self.update_defense_perception(sim);
+        self.update_defense_perception(sim, rules);
 
         // Deploy: the launch MCV deploys into the side's construction yard.
         // try_to_deploy tests the origin one cell up-left of the MCV with
@@ -7191,14 +7191,22 @@ impl SuperAi {
         let vehicle_busy = queue
             .iter()
             .any(|item| item.queue_category == crate::sim::production::ProductionCategory::Vehicle);
-        let economy_first = opening.harvester.is_some_and(|miner| {
-            // Two miners per standing dock, floored at the opening target:
-            // the growth tail's refinery rule (below) builds the next dock
-            // while the fleet saturates the standing ones, and the fleet
-            // must then grow to match or the rule starves itself.
-            let refineries = self.count_structures_of_type(sim, opening.refinery);
-            self.count_units_of_type(sim, miner) < (refineries * 2).max(HARVESTER_TARGET)
-        });
+        // The persona's wallet is the wave answer's: on a defense map the
+        // miner line, the fortress and the ferry commissions buy nothing
+        // the line holds (no ore behind the docks, no raids to ride), and
+        // every credit they drain is a tower the fort rows could not
+        // place (FoD3: the wallet died at tick ~3500, six towers short of
+        // the wave-1 air answer).
+        let defense_persona = self.defense.is_some();
+        let economy_first = !defense_persona
+            && opening.harvester.is_some_and(|miner| {
+                // Two miners per standing dock, floored at the opening target:
+                // the growth tail's refinery rule (below) builds the next dock
+                // while the fleet saturates the standing ones, and the fleet
+                // must then grow to match or the rule starves itself.
+                let refineries = self.count_structures_of_type(sim, opening.refinery);
+                self.count_units_of_type(sim, miner) < (refineries * 2).max(HARVESTER_TARGET)
+            });
         // The tier-2 tank takes over once the battle lab stands. The lab
         // standing is the switch's own condition: `cameo_draw_state` mirrors
         // only the sidebar's draw brightness (`StripClass::Draw`, no
@@ -7257,6 +7265,7 @@ impl SuperAi {
             // stand.
             Some(aa_name)
         } else if opening.fortress.is_some()
+            && !defense_persona
             && !self.fortress_issued
             && self.count_structures_of_type(sim, opening.battle_lab) >= 1
             && opening
@@ -7278,7 +7287,8 @@ impl SuperAi {
             // charges progressively, so no banked-cost wait belongs here.
             // `can_build`, not the cameo — the country-lock lesson again.
             opening.fortress
-        } else if !self.transport_issued
+        } else if !defense_persona
+            && !self.transport_issued
             && let Some(ferry_name) = opening
                 .amphibious_transport
                 .filter(|_| self.owns_structure_of_type(sim, opening.naval_yard))
@@ -9527,7 +9537,11 @@ impl SuperAi {
     /// Reads only: the trigger runtime's observer views, the entity census
     /// and the battle AI's latched home cell — no command decision consumes
     /// any of it until the D2 pillars land.
-    fn update_defense_perception(&mut self, sim: &crate::sim::world::Simulation) {
+    fn update_defense_perception(
+        &mut self,
+        sim: &crate::sim::world::Simulation,
+        rules: &crate::rules::ruleset::RuleSet,
+    ) {
         if self.defense.is_none() {
             return;
         }
@@ -9608,7 +9622,18 @@ impl SuperAi {
                             wave.infantry += count
                         }
                         crate::rules::object_type::ObjectCategory::Vehicle => {
-                            wave.vehicles += count
+                            // A jumpjet vehicle (the siege chopper) flies
+                            // where ground answers cannot shoot back; the
+                            // air ladder must answer it, not the armor
+                            // row (FoD3 wave 1 is 36 of them).
+                            if rules
+                                .object(sim.interner().resolve(entry.member_type.id))
+                                .is_some_and(|object| object.jumpjet)
+                            {
+                                wave.aircraft += count;
+                            } else {
+                                wave.vehicles += count;
+                            }
                         }
                         crate::rules::object_type::ObjectCategory::Aircraft => {
                             wave.aircraft += count
@@ -9642,7 +9667,20 @@ impl SuperAi {
             }
             match entity.category() {
                 crate::map::entities::EntityCategory::Infantry => composition.infantry += 1,
-                crate::map::entities::EntityCategory::Unit => composition.vehicles += 1,
+                crate::map::entities::EntityCategory::Unit => {
+                    // A jumpjet vehicle flies where ground answers cannot
+                    // shoot back: it counts with the aircraft its answer
+                    // must reach, not with the armor row (the same read the
+                    // schedule's taskforce entries make above).
+                    if rules
+                        .object(sim.interner().resolve(entity.type_ref()))
+                        .is_some_and(|object| object.jumpjet)
+                    {
+                        composition.aircraft += 1;
+                    } else {
+                        composition.vehicles += 1;
+                    }
+                }
                 crate::map::entities::EntityCategory::Aircraft => composition.aircraft += 1,
                 crate::map::entities::EntityCategory::Structure => composition.buildings += 1,
             }
@@ -11151,11 +11189,20 @@ impl SuperAi {
         // top of the tier.
         let heavy_per_yard = ground_per_yard_quota(enemy_ground).max(DEFENSE_PER_YARD_HEAVY)
             + usize::from(late_sink);
+        // The persona's wave air answer is per-anchor quota × anchors, not
+        // the battle AI's fixed cap: a wave-defense map's air answer is the
+        // whole program (FoD3 wave 1 is 36 choppers; the battle cap held
+        // the ladder at six towers for it).
+        let aa_cap = if self.defense.is_some() {
+            (AA_DEFENSE_CAP * 3).max(fort_count * aa_per_yard_quota(enemy_air))
+        } else {
+            AA_DEFENSE_CAP * 3
+        };
         let defenses = [
             (
                 opening.defense_aa,
                 aa_per_yard_quota(enemy_air),
-                AA_DEFENSE_CAP * 3,
+                aa_cap,
                 true,
             ),
             (

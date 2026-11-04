@@ -29,7 +29,7 @@
 //! real match. Every choice depends only on the simulation state and the
 //! tick, in integer math, so a run is as deterministic as the simulation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use vera20k_core::headless_scenario::{HeadlessScenario, battle_session};
 use vera20k_core::map::cell_index::CellGrid;
@@ -1338,11 +1338,16 @@ impl MatchScenario {
             .houses()
             .get(&house.id)
             .is_some_and(|state| state.is_defeated());
-        let credits = sim
+        let (credits, spent) = sim
             .houses()
             .get(&house.id)
-            .map(|state| i64::from(state.economy().credits()))
-            .unwrap_or(0);
+            .map(|state| {
+                (
+                    i64::from(state.economy().credits()),
+                    i64::from(state.economy().spent_credits()),
+                )
+            })
+            .unwrap_or((0, 0));
         let books = ai
             .defense_books()
             .map(|books| {
@@ -1368,10 +1373,137 @@ impl MatchScenario {
             })
             .unwrap_or_default();
         Some(format!(
-            "defense name={} infantry={} vehicles={} aircraft={} buildings={} credits={credits} defeated={defeated} {books}",
+            "defense name={} infantry={} vehicles={} aircraft={} buildings={} credits={credits} spent={spent} defeated={defeated} {books}",
             house.name, counts[0], counts[1], counts[2], counts[3],
         ))
     }
+
+    /// The defense run's force census: per type name, the hostile mobile
+    /// force and the defended house's own mobile force. Bench telemetry for
+    /// tuning (what the line fights, what it fields); read-only over the
+    /// census, no simulation effect. Hostile = owned by a non-Neutral house
+    /// other than the defended one — FoD3's waves ride Computer1, its
+    /// scenery is Neutral.
+    pub(crate) fn defense_census(&self, runtime: &SimRuntime) -> Option<String> {
+        let house = self.houses.iter().find(|house| house.defended)?;
+        let sim = &runtime.simulation;
+        let neutral = sim.interner().get("Neutral");
+        let mut own: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut own_struct: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut foe: BTreeMap<&str, usize> = BTreeMap::new();
+        // Octant buckets around the defended yard (the yard = its
+        // construction yard's cell): AA tower coverage vs the bearings the
+        // air actually works. `air` = aircraft + jumpjet vehicles.
+        let mut yard: Option<(f32, f32)> = None;
+        let mut tower_octants: BTreeMap<&str, [usize; 8]> = BTreeMap::new();
+        let mut foe_air_octants: [usize; 8] = [0; 8];
+        let mut foe_gnd_octants: [usize; 8] = [0; 8];
+        let entities: Vec<_> = sim
+            .entities()
+            .values()
+            .filter(|entity| entity.is_alive() && !entity.in_limbo())
+            .collect();
+        for entity in &entities {
+            if entity.owner() == house.id
+                && entity.category() == EntityCategory::Structure
+                && sim.interner().resolve(entity.type_ref()) == "GACNST"
+            {
+                yard = Some((entity.position.rx() as f32, entity.position.ry() as f32));
+            }
+        }
+        for entity in &entities {
+            let type_name = sim.interner().resolve(entity.type_ref());
+            if entity.owner() == house.id {
+                if entity.category() == EntityCategory::Structure {
+                    *own_struct.entry(type_name).or_default() += 1;
+                    if let (Some((x, y)), true) = (
+                        yard,
+                        matches!(type_name, "NASAM" | "ATESLA" | "AAPILL" | "TSTLA"),
+                    ) {
+                        tower_octants.entry(type_name).or_default()
+                            [octant_of(entity.position.rx(), entity.position.ry(), x, y)] += 1;
+                    }
+                } else {
+                    *own.entry(type_name).or_default() += 1;
+                }
+            } else if Some(entity.owner()) != neutral
+                && entity.category() != EntityCategory::Structure
+            {
+                *foe.entry(type_name).or_default() += 1;
+                let air = entity.category() == EntityCategory::Aircraft
+                    || runtime
+                        .resources
+                        .rules
+                        .object(type_name)
+                        .is_some_and(|object| object.jumpjet);
+                let bucket = match yard {
+                    Some((x, y)) => octant_of(entity.position.rx(), entity.position.ry(), x, y),
+                    None => 0,
+                };
+                if air {
+                    foe_air_octants[bucket] += 1;
+                } else {
+                    foe_gnd_octants[bucket] += 1;
+                }
+            }
+        }
+        let fmt = |map: &BTreeMap<&str, usize>| -> String {
+            let parts: Vec<String> = map
+                .iter()
+                .filter(|(_, count)| **count > 0)
+                .map(|(name, count)| format!("{name}:{count}"))
+                .collect();
+            if parts.is_empty() {
+                "-".into()
+            } else {
+                parts.join(",")
+            }
+        };
+        let octants_fmt = |buckets: &[usize; 8]| -> String {
+            const DIRS: [&str; 8] = ["E", "SE", "S", "SW", "W", "NW", "N", "NE"];
+            let parts: Vec<String> = DIRS
+                .iter()
+                .zip(buckets.iter())
+                .filter(|(_, count)| **count > 0)
+                .map(|(dir, count)| format!("{dir}:{count}"))
+                .collect();
+            if parts.is_empty() {
+                "-".into()
+            } else {
+                parts.join(",")
+            }
+        };
+        let towers_fmt: String = if tower_octants.is_empty() {
+            "-".into()
+        } else {
+            tower_octants
+                .iter()
+                .map(|(name, buckets)| format!("{name}[{}]", octants_fmt(buckets)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        Some(format!(
+            "census own=[{}] foe=[{}] bld=[{}] towers({}) air({}) gnd({})",
+            fmt(&own),
+            fmt(&foe),
+            fmt(&own_struct),
+            towers_fmt,
+            octants_fmt(&foe_air_octants),
+            octants_fmt(&foe_gnd_octants)
+        ))
+    }
+}
+
+/// The 8-way compass bucket of `cell` seen from `from` (screen frame, +y
+/// south): E, SE, S, SW, W, NW, N, NE — index 0..7.
+fn octant_of(x: u16, y: u16, from_x: f32, from_y: f32) -> usize {
+    let dx = f32::from(x) - from_x;
+    let dy = f32::from(y) - from_y;
+    // atan2 gives the bearing; 45-degree buckets, east = 0, clockwise
+    // through south (screen frame).
+    let angle = dy.atan2(dx).to_degrees();
+    let octant = ((angle / 45.0).round() as i32).rem_euclid(8);
+    octant as usize
 }
 
 #[cfg(test)]
