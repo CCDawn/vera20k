@@ -131,7 +131,7 @@ pub(crate) fn append_prepared(
     }
     draw(art.right_cap, layout.right_cap.x, layout.right_cap.y);
     for (slot, command) in slots.iter().copied().enumerate() {
-        if let Some(rect) = layout.slot(slot) {
+        if let (Some(rect), Some(command)) = (layout.slot(slot), command) {
             if let Some(lines) = commander_face_lines(
                 art.background,
                 gadgets,
