@@ -130,6 +130,10 @@ pub(crate) fn append_prepared(
         );
     }
     draw(art.right_cap, layout.right_cap.x, layout.right_cap.y);
+    // The `draw` closure holds `out` until the thumb-cap call below, so the
+    // commander faces collect here and append after that borrow ends; their
+    // 0.00047 depth keeps them over their tiles regardless of append order.
+    let mut commander_faces = Vec::new();
     for (slot, command) in slots.iter().copied().enumerate() {
         if let (Some(rect), Some(command)) = (layout.slot(slot), command) {
             if let Some(lines) = commander_face_lines(
@@ -140,7 +144,7 @@ pub(crate) fn append_prepared(
                 layout.bounds,
                 camera,
             ) {
-                out.extend(lines);
+                commander_faces.extend(lines);
             } else {
                 draw(bar_button_entry(art, gadgets, command), rect.x, rect.y);
             }
@@ -151,6 +155,7 @@ pub(crate) fn append_prepared(
         layout.left_cap.x,
         layout.left_cap.y,
     );
+    out.extend(commander_faces);
 }
 
 /// The shape one retail bar slot draws, through its published pressed bit.
