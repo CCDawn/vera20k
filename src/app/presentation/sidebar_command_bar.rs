@@ -131,8 +131,19 @@ pub(crate) fn append_prepared(
     }
     draw(art.right_cap, layout.right_cap.x, layout.right_cap.y);
     for (slot, command) in slots.iter().copied().enumerate() {
-        if let (Some(rect), Some(command)) = (layout.slot(slot), command) {
-            draw(bar_button_entry(art, gadgets, command), rect.x, rect.y);
+        if let Some(rect) = layout.slot(slot) {
+            if let Some(lines) = commander_face_lines(
+                art.background,
+                gadgets,
+                command,
+                rect,
+                layout.bounds,
+                camera,
+            ) {
+                out.extend(lines);
+            } else {
+                draw(bar_button_entry(art, gadgets, command), rect.x, rect.y);
+            }
         }
     }
     draw(
@@ -142,37 +153,207 @@ pub(crate) fn append_prepared(
     );
 }
 
-/// The shape one bar slot draws. The retail commands read their pressed bits
-/// as published; VERA commander mode's two appended buttons reuse existing
-/// shape slots — the takeover toggle draws the PlanningMode shape in its
-/// synced on/off frames, and the stance indicator draws the Guard shape
-/// while defending and the AttackMove shape (pressed frame) while attacking.
-/// Their on-states come from the gadget pass like the PlanningMode button's.
+/// The shape one retail bar slot draws, through its published pressed bit.
+/// The two VERA commander commands draw [`commander_face_lines`] instead of
+/// any shape, so this reads only the retail indexes.
 fn bar_button_entry(
     art: &crate::render::sidebar_chrome::CommandBarArt<SidebarChromeEntry>,
     gadgets: &crate::ui::sidebar::gadget_flash::SidebarGadgetState,
     command: usize,
 ) -> Option<SidebarChromeEntry> {
-    use crate::ui::sidebar::command_bar::{
-        COMMANDER_STANCE_ART_COMMANDS, COMMANDER_STANCE_COMMAND, COMMANDER_TAKEOVER_ART_COMMAND,
-        COMMANDER_TAKEOVER_COMMAND,
-    };
+    let pressed = gadgets
+        .command_pressed
+        .get(command)
+        .copied()
+        .unwrap_or(false);
+    art.buttons
+        .get(command)
+        .and_then(|frames| frames[usize::from(pressed)])
+}
+
+/// The takeover pawn: head, neck, collar, torso and base, centered on the
+/// tile's left half. VERA-specific; no native owner.
+const TAKEOVER_PAWN: &[(f32, f32, f32, f32)] = &[
+    (20., 8., 5., 4.),
+    (21., 12., 3., 2.),
+    (18., 14., 9., 2.),
+    (19., 16., 7., 4.),
+    (16., 20., 13., 2.),
+];
+/// The brackets around it, echoing the delegated mark's corner strokes at a
+/// button scale: the frame a commander hands a group across.
+const TAKEOVER_BRACKETS: &[(f32, f32, f32, f32)] = &[
+    (11., 5., 5., 1.),
+    (11., 5., 1., 5.),
+    (29., 5., 5., 1.),
+    (33., 5., 1., 5.),
+    (11., 26., 5., 1.),
+    (11., 22., 1., 5.),
+    (29., 26., 5., 1.),
+    (33., 22., 1., 5.),
+];
+/// The AI spark that joins the pawn once the takeover is on: a chevron
+/// pointing from the AI side at the bracketed group.
+const TAKEOVER_CHEVRON: &[(f32, f32, f32, f32)] = &[
+    (37., 9., 2., 1.),
+    (39., 10., 2., 1.),
+    (41., 11., 2., 1.),
+    (43., 12., 2., 1.),
+    (44., 13., 2., 2.),
+    (43., 15., 2., 1.),
+    (41., 16., 2., 1.),
+    (39., 17., 2., 1.),
+    (37., 18., 2., 1.),
+];
+/// The defend shield: a heater plate, one row per taper step.
+const STANCE_SHIELD: &[(f32, f32, f32, f32)] = &[
+    (17., 7., 18., 2.),
+    (17., 9., 2., 7.),
+    (33., 9., 2., 7.),
+    (18., 16., 2., 2.),
+    (32., 16., 2., 2.),
+    (19., 18., 2., 2.),
+    (31., 18., 2., 2.),
+    (20., 20., 2., 2.),
+    (30., 20., 2., 2.),
+    (21., 22., 2., 2.),
+    (29., 22., 2., 2.),
+    (22., 24., 2., 1.),
+    (28., 24., 2., 1.),
+    (24., 25., 4., 1.),
+];
+/// The attack swords: two bold diagonals crossing mid-tile, each guarded at
+/// its outer end.
+const STANCE_SWORDS: &[(f32, f32, f32, f32)] = &[
+    // Blades: from (12,8) down-right and from (36,8) down-left, one 2x1 step
+    // per row to the tips at row 24.
+    (12., 8., 2., 1.),
+    (13., 9., 2., 1.),
+    (14., 10., 2., 1.),
+    (15., 11., 2., 1.),
+    (16., 12., 2., 1.),
+    (17., 13., 2., 1.),
+    (18., 14., 2., 1.),
+    (19., 15., 2., 1.),
+    (20., 16., 2., 1.),
+    (21., 17., 2., 1.),
+    (22., 18., 2., 1.),
+    (23., 19., 2., 1.),
+    (24., 20., 2., 1.),
+    (25., 21., 2., 1.),
+    (26., 22., 2., 1.),
+    (27., 23., 2., 1.),
+    (28., 24., 2., 1.),
+    (36., 8., 2., 1.),
+    (35., 9., 2., 1.),
+    (34., 10., 2., 1.),
+    (33., 11., 2., 1.),
+    (32., 12., 2., 1.),
+    (31., 13., 2., 1.),
+    (30., 14., 2., 1.),
+    (29., 15., 2., 1.),
+    (28., 16., 2., 1.),
+    (27., 17., 2., 1.),
+    (26., 18., 2., 1.),
+    (25., 19., 2., 1.),
+    (23., 21., 2., 1.),
+    (22., 22., 2., 1.),
+    (21., 23., 2., 1.),
+    (20., 24., 2., 1.),
+    // The guards across the four blade ends, hilts out.
+    (12., 6., 2., 3.),
+    (36., 6., 2., 3.),
+    (28., 24., 2., 3.),
+    (20., 24., 2., 3.),
+];
+
+/// A face tint quantized the way `ui_overlays::delegated_mark_tint` quantizes
+/// its cyan: the bar's icons keep the retail presentation's encoded-RGB tint
+/// contract.
+fn retail_tint(color: [u8; 3]) -> [f32; 3] {
+    let [red, green, blue, _] =
+        crate::render::native_surface_format::ACTIVE_RETAIL_RGB565_PRESENTATION
+            .quantize_rgba8([color[0], color[1], color[2], 255]);
+    [red, green, blue].map(|channel| f32::from(channel) / 255.0)
+}
+
+/// VERA commander mode's two button faces (no native owner): icon geometry
+/// drawn over the neutral tile the slot already draws, borrowing no retail
+/// shape. The takeover toggle shows the bracketed pawn in the delegation
+/// mark's cyan once it is on, with the AI chevron beside it; the stance
+/// indicator draws a shield while defending and crossed swords while
+/// attacking. The lines sample the tile's own white bevel pixel, so a tint
+/// is the exact line color, and they draw just in front of the tile.
+fn commander_face_lines(
+    background: Option<SidebarChromeEntry>,
+    gadgets: &crate::ui::sidebar::gadget_flash::SidebarGadgetState,
+    command: usize,
+    rect: Rect,
+    clip: Rect,
+    camera: [f32; 2],
+) -> Option<Vec<SpriteInstance>> {
+    use crate::ui::sidebar::command_bar::{COMMANDER_STANCE_COMMAND, COMMANDER_TAKEOVER_COMMAND};
+    let background = background?;
+    let mut runs: Vec<&'static [(f32, f32, f32, f32)]> = Vec::new();
+    let tint;
     match command {
         COMMANDER_TAKEOVER_COMMAND => {
-            art.buttons[COMMANDER_TAKEOVER_ART_COMMAND][usize::from(gadgets.commander_takeover_on)]
+            runs.push(TAKEOVER_PAWN);
+            runs.push(TAKEOVER_BRACKETS);
+            if gadgets.commander_takeover_on {
+                tint = crate::app::presentation::ui_overlays::delegated_mark_tint();
+                runs.push(TAKEOVER_CHEVRON);
+            } else {
+                tint = [1.0; 3];
+            }
         }
         COMMANDER_STANCE_COMMAND => {
-            let (art_command, on) = if gadgets.commander_stance_attack {
-                (COMMANDER_STANCE_ART_COMMANDS[1], true)
+            if gadgets.commander_stance_attack {
+                tint = retail_tint([255, 0, 0]);
+                runs.push(STANCE_SWORDS);
             } else {
-                (COMMANDER_STANCE_ART_COMMANDS[0], false)
-            };
-            art.buttons[art_command][usize::from(on)]
+                tint = [1.0; 3];
+                runs.push(STANCE_SHIELD);
+            }
         }
-        // The ButtonList reader can only name the retail commands, so any
-        // other slot index is one of theirs.
-        _ => art.buttons[command][usize::from(gadgets.command_pressed[command])],
+        _ => return None,
     }
+    // BTTNBKGD's top bevel row is pure white across the whole plate (the
+    // retail bar capture's slot rows at canvas row 2), so one pixel of it
+    // tinted is any line color the retail palette presentation can show.
+    let sample = |x: f32, y: f32| {
+        [
+            background.uv_origin[0] + x / background.pixel_size[0] * background.uv_size[0],
+            background.uv_origin[1] + y / background.pixel_size[1] * background.uv_size[1],
+        ]
+    };
+    let texel = [
+        background.uv_size[0] / background.pixel_size[0],
+        background.uv_size[1] / background.pixel_size[1],
+    ];
+    let mut out = Vec::new();
+    for &(x, y, w, h) in runs.iter().copied().flatten() {
+        let left = (rect.x + x).max(clip.x);
+        let top = (rect.y + y).max(clip.y);
+        let right = (rect.x + x + w).min(clip.x + clip.w);
+        let bottom = (rect.y + y + h).min(clip.y + clip.h);
+        if right <= left || bottom <= top {
+            continue;
+        }
+        out.push(SpriteInstance {
+            position: [camera[0] + left, camera[1] + top],
+            size: [right - left, bottom - top],
+            uv_origin: sample(8.0, 2.0),
+            uv_size: texel,
+            // The tile draws at 0.00048; a step in front keeps the icon over
+            // the plate like the cameo strips draw over their sprites.
+            depth: 0.00047,
+            tint,
+            alpha: 1.0,
+            ..Default::default()
+        });
+    }
+    Some(out)
 }
 
 fn append_clipped(
@@ -323,5 +504,102 @@ mod tests {
             ([0.0, 736.0], [856.0, 32.0])
         );
         assert_eq!(native[0].uv_size, art.spacer.unwrap().uv_size);
+    }
+
+    /// The commander buttons draw VERA's own faces over the neutral tile —
+    /// borrowing no retail shape — through both states: the takeover pawn
+    /// turns the delegation cyan and gains the AI chevron once the mode is
+    /// on, and the stance face switches the defend shield to the attack
+    /// swords. A retail command keeps its shape slot untouched.
+    #[test]
+    fn commander_buttons_draw_their_own_faces_in_both_states() {
+        use crate::ui::sidebar::command_bar::{
+            COMMANDER_STANCE_COMMAND, COMMANDER_TAKEOVER_COMMAND,
+        };
+        let mut art = bar_art();
+        art.buttons[9] = [
+            Some(SidebarChromeEntry {
+                uv_origin: [9.0 / 1024.0, 0.0],
+                uv_size: [52.0 / 1024.0, 1.0 / 32.0],
+                pixel_size: [52.0, 32.0],
+            }),
+            Some(SidebarChromeEntry {
+                uv_origin: [10.0 / 1024.0, 0.0],
+                uv_size: [52.0 / 1024.0, 1.0 / 32.0],
+                pixel_size: [52.0, 32.0],
+            }),
+        ];
+        let layout =
+            CommandBarLayout::new([800, 600], 168, [28, 32], [52, 32], [28, 32], true).unwrap();
+        let slots = [
+            Some(COMMANDER_TAKEOVER_COMMAND),
+            Some(COMMANDER_STANCE_COMMAND),
+            Some(9),
+        ];
+        let draw = |gadgets: &SidebarGadgetState| {
+            let mut out = Vec::new();
+            append_prepared(&mut out, &art, layout, &slots, gadgets, [0.0; 2]);
+            out
+        };
+        // The faces draw a step in front of the 0.00048 shapes.
+        let icons = |out: &[SpriteInstance], slot: usize| -> Vec<SpriteInstance> {
+            let rect = layout.slot(slot).unwrap();
+            out.iter()
+                .filter(|sprite| {
+                    sprite.depth == 0.00047
+                        && sprite.position[0] >= rect.x
+                        && sprite.position[0] < rect.x + rect.w
+                })
+                .copied()
+                .collect()
+        };
+        let mut gadgets = SidebarGadgetState::default();
+        let idle = draw(&gadgets);
+        let takeover_idle = icons(&idle, 0);
+        assert_eq!(
+            takeover_idle.len(),
+            TAKEOVER_PAWN.len() + TAKEOVER_BRACKETS.len()
+        );
+        assert!(takeover_idle.iter().all(|sprite| sprite.tint == [1.0; 3]));
+        let stance_idle = icons(&idle, 1);
+        assert_eq!(stance_idle.len(), STANCE_SHIELD.len());
+        assert!(stance_idle.iter().all(|sprite| sprite.tint == [1.0; 3]));
+        // Every line samples one texel of the tile's white bevel.
+        assert!(
+            takeover_idle
+                .iter()
+                .chain(&stance_idle)
+                .all(|sprite| sprite.uv_size == [2f32.powi(-10); 2])
+        );
+        // The borrowed PlanningMode shape keeps drawing at its own slot: the
+        // idle tile and its shape are two full-size sprites there.
+        let planning_x = layout.slot(2).unwrap().x;
+        assert_eq!(
+            idle.iter()
+                .filter(|sprite| sprite.size == [52.0; 2] && sprite.position[0] == planning_x)
+                .count(),
+            2
+        );
+
+        // Takeover on: the face turns the delegation cyan and gains the
+        // chevron.
+        gadgets.commander_takeover_on = true;
+        let takeover_on = icons(&draw(&gadgets), 0);
+        assert_eq!(
+            takeover_on.len(),
+            takeover_idle.len() + TAKEOVER_CHEVRON.len()
+        );
+        let cyan = crate::app::presentation::ui_overlays::delegated_mark_tint();
+        assert!(takeover_on.iter().any(|sprite| sprite.tint == cyan));
+        assert!(takeover_on.iter().any(|sprite| sprite.tint != cyan));
+
+        // Stance attack: the swords replace the shield, in red.
+        gadgets.commander_takeover_on = false;
+        gadgets.commander_stance_attack = true;
+        let stance_attack = icons(&draw(&gadgets), 1);
+        assert_eq!(stance_attack.len(), STANCE_SWORDS.len());
+        let red = retail_tint([255, 0, 0]);
+        assert!(red != [1.0; 3]);
+        assert!(stance_attack.iter().all(|sprite| sprite.tint == red));
     }
 }

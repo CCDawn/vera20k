@@ -5,8 +5,9 @@ use super::*;
 /// VERA commander mode's gadget ids, beside the retail command block
 /// (0xD6..0xE0) and ahead of the thumb pair (0xF0/0xF1). Their commands sit
 /// past the retail eleven (`crate::ui::sidebar::command_bar::
-/// COMMANDER_TAKEOVER_COMMAND` / `COMMANDER_STANCE_COMMAND`); both reuse
-/// existing shape slots — no new art assets.
+/// COMMANDER_TAKEOVER_COMMAND` / `COMMANDER_STANCE_COMMAND`); both draw
+/// VERA's own runtime faces over the neutral tile, borrowing no retail
+/// shape — no new art assets.
 const ID_COMMANDER_TAKEOVER: u16 = 0xE2;
 const ID_COMMANDER_STANCE: u16 = 0xE3;
 
