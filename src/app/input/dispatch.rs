@@ -2354,6 +2354,12 @@ fn dispatch_retail_hotkey(state: &mut AppState, command: HotkeyCommand) {
 /// existing delegations in place. No-op without
 /// `[gameplay] commander_mode`.
 pub(crate) fn toggle_takeover_mode(state: &mut AppState) {
+    // Diagnostic, remove once the takeover no-show is named.
+    log::info!(
+        "[COMMANDER] toggle fired enabled={} takeover->{}",
+        state.match_state.commander_mode_enabled,
+        !state.match_state.input.takeover_mode
+    );
     if !state.match_state.commander_mode_enabled {
         return;
     }

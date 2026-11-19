@@ -661,6 +661,10 @@ impl App {
             .as_ref()
             .map(|cfg| cfg.gameplay.commander_mode)
             .unwrap_or(false);
+        // Diagnostic, remove once the takeover no-show is named.
+        log::info!(
+            "[COMMANDER] startup defense_ai={defense_ai_enabled} commander_mode={commander_mode_enabled}"
+        );
         let sidebar_layout_spec = SidebarChromeLayoutSpec::stock();
         let mut startup_asset_manager = game_config.as_ref().and_then(|config| {
             startup_asset_or_error(
