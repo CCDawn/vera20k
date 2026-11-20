@@ -721,6 +721,20 @@ const AIRSTRIKE_RETRY_TICKS: u32 = 900;
 const PLACE_STRIKES: u32 = 3;
 const PLACE_PAUSE_TICKS: u32 = 900;
 
+/// Takeover abandon grace: ticks a strike-paused ready building keeps its
+/// production category busy under a takeover brain ([`SuperAi::production_takeover`])
+/// before the placement limb abandons it with the AI-house cancel escape.
+/// Without it a wedged ready item held its queue forever — the P3 gating
+/// left every [`Command::CancelProductionByType`] escape off for the
+/// takeover (observed live: seven buildings placed, then building
+/// production frozen for the rest of the game while the unit queues ran
+/// on). The window rides the pause book — it opens
+/// [`PLACE_PAUSE_TICKS`] after the type's placement pause armed, long
+/// past the three live strikes — and a player arming a manual placement
+/// answers a ready item well inside it, so accidental cancels of
+/// player-held items stay rare.
+const TAKEOVER_STUCK_ABANDON_TICKS: u32 = 150;
+
 /// Ticks before a war factory's rally correction is re-attempted: a
 /// desired ring cell the base's own buildings occupy gets the SetRally
 /// refused, and without pacing the re-issue loop starved the whole
@@ -3388,6 +3402,19 @@ fn queue_category_busy(
     queue.iter().any(|item| item.queue_category == category)
 }
 
+/// Whether a strike-paused ready type's takeover abandon grace has
+/// elapsed: the pause book stores the lift tick, so the pause armed at
+/// `pause_until - PLACE_PAUSE_TICKS`, and the grace
+/// ([`TAKEOVER_STUCK_ABANDON_TICKS`]) runs from the arm, not the lift —
+/// the item has sat ready through the strikes that armed the pause on
+/// top of it. The saturating reads keep a book entry near the epoch from
+/// wrapping. A pure read; [`SuperAi::place_ready_buildings`]'s abandon
+/// arm gates its [`Command::CancelProductionByType`] on this.
+fn takeover_abandon_due(pause_until: u32, tick: u32) -> bool {
+    tick.saturating_sub(pause_until.saturating_sub(PLACE_PAUSE_TICKS))
+        >= TAKEOVER_STUCK_ABANDON_TICKS
+}
+
 /// The production prologue's reads (P3), shared verbatim by the combat
 /// chain's [`SuperAi::orders`] and the takeover's
 /// [`SuperAi::production_orders`]: the pinned opening table, the standing
@@ -3409,10 +3436,11 @@ pub struct SuperAi {
     /// P3 full production takeover: bound through [`Self::production_brain`]
     /// for the commander's Lieutenant, this brain runs the production limbs
     /// for the local human house and holds the takeover discipline — it
-    /// issues no cancel, leaves the factory rallies and the primary wheel
-    /// to the player, and queues only into an idle category. A
-    /// command-driven AI house's brain keeps `false` and behaves exactly as
-    /// before.
+    /// issues no cancel (save the strike-paused abandon,
+    /// [`TAKEOVER_STUCK_ABANDON_TICKS`]), leaves the factory rallies and
+    /// the primary wheel to the player, and queues only into an idle
+    /// category. A command-driven AI house's brain keeps `false` and
+    /// behaves exactly as before.
     production_takeover: bool,
     /// The tick the next MCV deploy may be issued at.
     next_deploy_tick: u32,
@@ -4299,7 +4327,8 @@ impl SuperAi {
     /// P3 full production takeover: the production limbs of [`Self::orders`]
     /// alone — placement, then the build ladder and its unit queues — for a
     /// house whose combat the commander's Lieutenant drives. Bind through
-    /// [`Self::production_brain`]: a takeover brain issues no cancel, skips
+    /// [`Self::production_brain`]: a takeover brain issues no cancel (save
+    /// the strike-paused abandon, [`TAKEOVER_STUCK_ABANDON_TICKS`]), skips
     /// the production-side steering a human player owns (the factory
     /// rallies, the primary-factory wheel) and queues only into a category
     /// whose queue is idle ([`queue_category_busy`] — the player's own
@@ -8508,9 +8537,10 @@ impl SuperAi {
     /// One owner: the combat chain's pass and the takeover's
     /// [`Self::production_orders`] both consume this method. The cancel
     /// escapes stay AI-house behavior — a takeover brain
-    /// ([`Self::production_takeover`]) never cancels, so a paused ready
-    /// item sits the pass out instead (the player can place or cancel it
-    /// themselves).
+    /// ([`Self::production_takeover`]) lets a paused ready item sit the
+    /// pass out (the player can place or cancel it themselves) until the
+    /// abandon grace ([`TAKEOVER_STUCK_ABANDON_TICKS`]) elapses and the
+    /// limb restores the AI-house cancel for that one item.
     #[allow(clippy::too_many_arguments)]
     fn place_ready_buildings(
         &mut self,
@@ -8542,6 +8572,53 @@ impl SuperAi {
         self.place_stuck
             .retain(|type_id, _| ready_stock.iter().any(|item| item.type_id == *type_id));
         self.place_pause_until.retain(|_, until| tick < *until);
+        // The takeover abandon (D2): a strike-paused ready item holds its
+        // production category busy (`queue_category_busy`), and with the
+        // P3 gating all the cancel escapes below stay off for a takeover
+        // brain, the item never left — a cramped base whose site ring
+        // exhausted froze that whole production category while the other
+        // queues ran on (observed). Past the abandon grace
+        // ([`TAKEOVER_STUCK_ABANDON_TICKS`]) the takeover restores exactly
+        // the AI-house cancel escape for that one item: the credits come
+        // back, the category frees and the ladder re-queues the type next
+        // pass. Strictly additional — an AI house never enters this arm,
+        // its flow below is byte-identical. An expansion-intent item also
+        // drops its intent mark, as the AI-house escape does: the ring
+        // refused the type, so a re-queue would walk back into the same
+        // refusing ring and re-arm the whole pause-abandon cycle.
+        if self.production_takeover
+            && let Some((type_id, _)) = ready_stock
+                .iter()
+                .filter_map(|item| {
+                    self.place_pause_until
+                        .get(&item.type_id)
+                        .map(|until| (item.type_id, until))
+                })
+                .find(|(_, until)| takeover_abandon_due(**until, tick))
+        {
+            self.place_pause_until.remove(&type_id);
+            self.place_stuck.remove(&type_id);
+            if self
+                .placement_intent
+                .is_some_and(|(intent, route)| {
+                    intent == type_id && route == PlacementRoute::Expansion
+                })
+            {
+                self.placement_intent = None;
+            }
+            log::info!(
+                "[COMMANDER] takeover abandon tick={tick} type={} grace={TAKEOVER_STUCK_ABANDON_TICKS} pause={PLACE_PAUSE_TICKS}",
+                sim.interner().resolve(type_id)
+            );
+            return vec![CommandEnvelope::new(
+                self.house,
+                at,
+                Command::CancelProductionByType {
+                    type_id,
+                    all: false,
+                },
+            )];
+        }
         if let Some(ready) = ready_stock
             .iter()
             .filter(|item| {
@@ -22295,14 +22372,17 @@ mod tests {
         LIEUTENANT_RECALL_RADIUS, LIEUTENANT_REORDER_TICKS, LIEUTENANT_STANCE_RADIUS_NOTCH,
         Lieutenant, LieutenantStance,
         OPENINGS,
-        ORE_ENEMY_DIRECTION_BIAS, PlacementRoute, ROLE_SHARE_BASE, ROLE_SHARE_BOOST, Role,
-        RosterEntry, SuperAi, SuperAiDifficulty, TECH_BUILDING_TYPES, UNLIMITED_WALLET_FLOOR,
+        ORE_ENEMY_DIRECTION_BIAS, PLACE_PAUSE_TICKS, PlacementRoute, ROLE_SHARE_BASE,
+        ROLE_SHARE_BOOST, Role,
+        RosterEntry, SuperAi, SuperAiDifficulty, TAKEOVER_STUCK_ABANDON_TICKS,
+        TECH_BUILDING_TYPES, UNLIMITED_WALLET_FLOOR,
         aa_per_yard_quota, aa_unit_target, aa_vehicle_target, anti_air_demand, barracks_quota,
         capture_priority_rank, enemy_direction_bias, entrance_choke_cell, factory_quota,
         find_defense_site_around, foundation_keeps_gap, ground_per_yard_quota, infer_tier,
         lieutenant_engage_radius, lieutenant_target_rank, nearest_connected_target, rally_anchor,
         queue_category_busy,
-        spy_infiltration_rank, tech_bank_short, wall_ring_cells, within_wave_path,
+        spy_infiltration_rank, takeover_abandon_due, tech_bank_short, wall_ring_cells,
+        within_wave_path,
     };
     use vera20k_core::sim::intern::InternedId;
     use vera20k_core::sim::runtime::SimRuntime;
@@ -22460,6 +22540,28 @@ mod tests {
         assert!(!queue_category_busy(&queue, ProductionCategory::Defense));
         assert!(!queue_category_busy(&queue, ProductionCategory::Aircraft));
         assert!(!queue_category_busy(&[], ProductionCategory::Vehicle));
+    }
+
+    /// The takeover abandon grace rides the pause book: the window opens
+    /// `TAKEOVER_STUCK_ABANDON_TICKS` after the pause armed (the lift tick
+    /// minus `PLACE_PAUSE_TICKS`), not after it lifts, and a book entry
+    /// near the epoch saturates instead of wrapping.
+    #[test]
+    fn takeover_abandon_waits_out_the_grace_from_the_pause_arm() {
+        let armed_at = 400u32;
+        let until = armed_at + PLACE_PAUSE_TICKS;
+        assert!(!takeover_abandon_due(until, armed_at));
+        assert!(!takeover_abandon_due(until, armed_at + TAKEOVER_STUCK_ABANDON_TICKS - 1));
+        assert!(takeover_abandon_due(until, armed_at + TAKEOVER_STUCK_ABANDON_TICKS));
+        // Still due at the pause's own lift tick: the item sat ready
+        // through the whole pause span, far past the grace.
+        assert!(takeover_abandon_due(until, until));
+        // A lift tick below PLACE_PAUSE_TICKS would underflow a plain
+        // subtraction; the saturating read keeps the grace computable.
+        assert!(takeover_abandon_due(
+            TAKEOVER_STUCK_ABANDON_TICKS,
+            TAKEOVER_STUCK_ABANDON_TICKS
+        ));
     }
 
     #[test]
