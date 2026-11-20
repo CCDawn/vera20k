@@ -4323,7 +4323,15 @@ impl SuperAi {
         else {
             return Vec::new();
         };
-        let placed = self.place_ready_buildings(runtime, opening, &owner, home_center, tick, at);
+        let placed = self.place_ready_buildings(
+            runtime,
+            opening,
+            &owner,
+            home_center,
+            outpost_anchor,
+            tick,
+            at,
+        );
         if !placed.is_empty() {
             return placed;
         }
@@ -4817,7 +4825,15 @@ impl SuperAi {
         // The placement limb (P3): the ready-building pass moved verbatim
         // into [`Self::place_ready_buildings`], so the takeover's
         // [`Self::production_orders`] runs the same body.
-        let placed = self.place_ready_buildings(runtime, opening, &owner, home_center, tick, at);
+        let placed = self.place_ready_buildings(
+            runtime,
+            opening,
+            &owner,
+            home_center,
+            outpost_anchor,
+            tick,
+            at,
+        );
         if !placed.is_empty() {
             return placed;
         }
@@ -6575,7 +6591,7 @@ impl SuperAi {
         home_center: Option<(i16, i16)>,
         outpost_anchor: Option<(i16, i16)>,
         tick: u32,
-        at: u32,
+        at: u64,
     ) -> Vec<CommandEnvelope> {
         let sim = &runtime.simulation;
         let rules = &runtime.resources.rules;
@@ -7581,7 +7597,7 @@ impl SuperAi {
                                         yard_ty,
                                         yard,
                                         self.house,
-                                        Some(owner.as_str()),
+                                        Some(owner),
                                         NAVAL_SITE_RADIUS,
                                     )
                                 })
@@ -8502,8 +8518,9 @@ impl SuperAi {
         opening: &'static Opening,
         owner: &str,
         home_center: Option<(i16, i16)>,
+        outpost_anchor: Option<(i16, i16)>,
         tick: u32,
-        at: u32,
+        at: u64,
     ) -> Vec<CommandEnvelope> {
         let sim = &runtime.simulation;
         let rules = &runtime.resources.rules;
@@ -8705,7 +8722,7 @@ impl SuperAi {
                                     // the pick re-refused until the strike
                                     // pause lifted — the loop the owner
                                     // filter closes.
-                                    Some(owner.as_str()),
+                                    Some(owner),
                                 )
                             })
                         })
@@ -8765,7 +8782,7 @@ impl SuperAi {
                                 ty,
                                 center,
                                 self.house,
-                                Some(owner.as_str()),
+                                Some(owner),
                                 EXPANSION_SITE_RADIUS,
                             )
                             .or_else(|| {
@@ -8776,7 +8793,7 @@ impl SuperAi {
                                     ty,
                                     center,
                                     self.house,
-                                    Some(owner.as_str()),
+                                    Some(owner),
                                     EXPANSION_SITE_RADIUS * 2,
                                 )
                             });
@@ -8822,7 +8839,7 @@ impl SuperAi {
                                         self.house,
                                         Some(spawn),
                                         axis,
-                                        Some(owner.as_str()),
+                                        Some(owner),
                                     )
                                     // A packed field keeps the uniform
                                     // walk's degraded pass — a gun at home
@@ -8842,7 +8859,7 @@ impl SuperAi {
                                                 ty,
                                                 home,
                                                 self.house,
-                                                Some(owner.as_str()),
+                                                Some(owner),
                                                 SITE_SEARCH_RADIUS,
                                             )
                                         })
@@ -8885,7 +8902,7 @@ impl SuperAi {
                                                 ty,
                                                 home,
                                                 self.house,
-                                                Some(owner.as_str()),
+                                                Some(owner),
                                                 SITE_SEARCH_RADIUS,
                                             )
                                         })
@@ -8897,7 +8914,7 @@ impl SuperAi {
                                             ty,
                                             home,
                                             self.house,
-                                            Some(owner.as_str()),
+                                            Some(owner),
                                             SITE_SEARCH_RADIUS,
                                         )
                                     }
@@ -29601,7 +29618,7 @@ mod tests {
                 ty,
                 home,
                 house,
-                Some(owner.as_str()),
+                Some(owner),
                 radius,
             ),
             None,
