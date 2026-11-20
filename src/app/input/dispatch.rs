@@ -2364,6 +2364,21 @@ pub(crate) fn toggle_takeover_mode(state: &mut AppState) {
         return;
     }
     state.match_state.input.takeover_mode = !state.match_state.input.takeover_mode;
+    if state.match_state.input.takeover_mode {
+        // Arming with a standing selection delegates it at once: the player
+        // selects first, presses the takeover toggle second. Selections made
+        // after arming hand over at their commit (the reconcile edge below).
+        let standing: Vec<u64> = state
+            .match_state
+            .input
+            .selection_committed
+            .as_ref()
+            .map(|committed| committed.order.clone())
+            .unwrap_or_default();
+        if !standing.is_empty() {
+            auto_delegate_selected(state, &standing);
+        }
+    }
 }
 
 /// VERA commander mode: cycle the lieutenant's global posture (defend ->
@@ -3160,6 +3175,7 @@ pub(crate) fn reconcile_selection_order_after_sim(
         return;
     };
     let selected = logic_selects(outputs);
+    let selection_was_pending = state.match_state.input.selection_order_pending;
     reconcile_selection_order_for_sim(
         &mut state.match_state.input,
         &runtime.simulation,
@@ -3177,12 +3193,21 @@ pub(crate) fn reconcile_selection_order_after_sim(
             .simulation
             .flash_selected_for_current_player(&selected, &runtime.resources.rules);
     }
-    // VERA commander mode: a completed selection of the local player's own
-    // delegatable assets hands itself to the lieutenant while the takeover
-    // toggle is on — one AutoReact delegation per completing frame, whatever
-    // produced the selection (box, click or type select).
-    if state.match_state.input.takeover_mode && !selected.is_empty() {
-        auto_delegate_selected(state, &selected);
+    // VERA commander mode: the frame a selection command commits is the
+    // delegation edge. Input selects (box, click, type select) apply as
+    // Select snapshots that raise no ObjectSelected — that output is
+    // logic-select-only (crew, parasite, planning reselects) — so the
+    // ledger's pending→committed transition, not the frame's logic Selects,
+    // is what hands the player's own delegatable assets to the lieutenant
+    // while the takeover toggle is on. Arming the toggle with a standing
+    // selection delegates it in `toggle_takeover_mode`.
+    if state.match_state.input.takeover_mode
+        && selection_was_pending
+        && !state.match_state.input.selection_order_pending
+        && !state.match_state.input.selection_order.is_empty()
+    {
+        let committed: Vec<u64> = state.match_state.input.selection_order.clone();
+        auto_delegate_selected(state, &committed);
     }
 }
 
