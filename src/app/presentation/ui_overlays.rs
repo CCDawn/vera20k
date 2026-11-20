@@ -1370,7 +1370,8 @@ pub(crate) struct TechnoExtras {
     pub talk_bubble: Option<SpriteInstance>,
     /// VERA's Command Mode delegation mark (no native owner): the fixed corner
     /// bracket's world-pixel commands, drawn after this parent's other status
-    /// with the status text's own white-texture material.
+    /// with the status text's own white-texture material. The delegated
+    /// health-bar underline rides the same lane when the parent draws a bar.
     pub delegated: Vec<SpriteInstance>,
 }
 
@@ -1846,22 +1847,30 @@ pub(crate) fn delegated_mark_tint() -> [f32; 3] {
     [red, green, blue].map(|channel| f32::from(channel) / 255.0)
 }
 
+/// The delegated mark's visibility gate, shared by the corner bracket and the
+/// health underline (no native owner): only an object the commander actually
+/// delegated and the local player truly sees carries either. Like the rank
+/// pip, both are withheld from an object the player only sees disguised.
+fn delegated_mark_admitted(entity: &ObjectRecord) -> bool {
+    !(entity.seen.disguised_to_observer || entity.seen.visual_character == 5)
+        && crate::render::snapshot::SnapshotObject::delegated(entity)
+}
+
 /// VERA's Command Mode delegation mark (no native owner): the delegated
-/// object's fixed corner bracket in world pixels. Two one-pixel strokes join
-/// at the object's top-left, mirroring the distances the veteran pip keeps to
-/// its bottom-right corner, so mark and pip never read as the same command.
-/// It draws with the status text's opaque white-texture material and needs no
-/// art asset. Like the rank pip, it is withheld from an object the local
-/// player cannot see or only sees disguised.
+/// object's fixed corner bracket in world pixels. Two three-pixel strokes
+/// (6x3 and 3x6 arms) join at the object's top-left, mirroring the distances
+/// the veteran pip keeps to its bottom-right corner, so mark and pip never
+/// read as the same command; the three-pixel weight stays legible at ordinary
+/// zoom, where a one-pixel stroke vanished. It draws with the status text's
+/// opaque white-texture material and needs no art asset. Like the rank pip,
+/// it is withheld from an object the local player cannot see or only sees
+/// disguised.
 pub(crate) fn delegated_mark_commands(
     entity: &ObjectRecord,
     point: (f32, f32),
     viewport: StatusViewport,
 ) -> Vec<SpriteInstance> {
-    if entity.seen.disguised_to_observer || entity.seen.visual_character == 5 {
-        return Vec::new();
-    }
-    if !crate::render::snapshot::SnapshotObject::delegated(entity) {
+    if !delegated_mark_admitted(entity) {
         return Vec::new();
     }
     let (dx, dy) = if entity.category() == EntityCategory::Infantry {
@@ -1883,10 +1892,51 @@ pub(crate) fn delegated_mark_commands(
         };
         viewport.contains(&instance).then_some(instance)
     };
-    [command([4.0, 1.0]), command([1.0, 4.0])]
+    [command([6.0, 3.0]), command([3.0, 6.0])]
         .into_iter()
         .flatten()
         .collect()
+}
+
+/// The delegated health underline's pixel height, and how far below a pip's
+/// centered row it starts: the pip art bottoms two pixels below its center
+/// whether the frame is three or four tall, so the line sits flush against
+/// the bar's bottom edge. VERA-specific: no native owner.
+const DELEGATED_UNDERLINE_HEIGHT: f32 = 2.0;
+const DELEGATED_UNDERLINE_DROP: f32 = 2.0;
+
+/// VERA's Command Mode health underline (no native owner): the delegated
+/// mark again along the bottom edge of the health bar the parent just drew —
+/// one rect per bar pip, so a building's diagonal row is followed. It uses
+/// the corner bracket's tint and white-texture lane, and takes the bar row's
+/// own zoom anchor so wheel zoom keeps it glued to that bar. Rects are
+/// `(x, y, width)` at the line's final 1:1 position; [`StatusViewport`]
+/// culling and the row's `zoom` rescale apply here, as they do to the bar
+/// itself. `techno_extras_for_parent` emits it through
+/// [`delegated_mark_admitted`] only from the paths that drew the bar, so the
+/// line never appears alone.
+pub(crate) fn delegated_health_underline_commands(
+    rects: impl IntoIterator<Item = (f32, f32, f32)>,
+    anchor: (f32, f32),
+    zoom: f32,
+    viewport: StatusViewport,
+) -> Vec<SpriteInstance> {
+    let tint = delegated_mark_tint();
+    let mut instances: Vec<SpriteInstance> = rects
+        .into_iter()
+        .map(|(x, y, width)| SpriteInstance {
+            position: [x, y],
+            size: [width, DELEGATED_UNDERLINE_HEIGHT],
+            uv_origin: [0.0, 0.0],
+            uv_size: [1.0, 1.0],
+            tint,
+            alpha: 1.0,
+            ..Default::default()
+        })
+        .collect();
+    keep_health_pips_screen_size(&mut instances, anchor, zoom);
+    instances.retain(|instance| viewport.contains(instance));
+    instances
 }
 
 /// One Techno DrawExtras6F5190 parent: clock, wrench, rank, then health6F64A0.
@@ -2258,6 +2308,23 @@ pub(crate) fn techno_extras_for_parent(
         if pip_zoom < 1.0 {
             keep_health_strip_screen_size(&mut strip, start, pip_zoom);
         }
+        // VERA's Command Mode underline (no native owner): flush under each
+        // pip of the diagonal row this parent just drew, in the pip count the
+        // zoom out shortened the row to, admitted like the mark itself.
+        if delegated_mark_admitted(entity) {
+            strip.delegated.extend(delegated_health_underline_commands(
+                (0..num_pips).map(|index| {
+                    (
+                        start.0 - (index * 4) as f32 - 2.0,
+                        start.1 + (index * 2) as f32 + DELEGATED_UNDERLINE_DROP,
+                        4.0,
+                    )
+                }),
+                start,
+                pip_zoom,
+                viewport,
+            ));
+        }
         // Zooming in retains world dimensions; zooming out uses fewer native
         // pixel pips. Cargo/garrison rows retain their existing world geometry.
         //6F659E projects the foundation edge at Z=0;6F682C passes it to
@@ -2351,6 +2418,21 @@ pub(crate) fn techno_extras_for_parent(
                 sy + delta + pip_offset[1],
             ),
             0.0005,
+        ));
+    }
+    // VERA's Command Mode underline (no native owner): flush under the health
+    // row this parent just drew, at the full row width, admitted like the
+    // mark itself, so it never appears without the bar beneath it.
+    if delegated_mark_admitted(entity) {
+        strip.delegated.extend(delegated_health_underline_commands(
+            [(
+                sx + pip_offset[0] - UNIT_PIP_STEP_X / 2.0,
+                sy + delta + pip_offset[1] + DELEGATED_UNDERLINE_DROP,
+                num_pips as f32 * UNIT_PIP_STEP_X,
+            )],
+            (sx, sy),
+            viewport.zoom,
+            viewport,
         ));
     }
     //709B0F/6F6A8E: nonbuilding scale starts at health anchor(-15,+10),
