@@ -21109,6 +21109,18 @@ const LIEUTENANT_SEEK_RADIUS: i16 = 24;
 /// still fits the `i32` distance compare in `best_hostile_near`.
 const LIEUTENANT_MAP_SEEK_RADIUS: i16 = i16::MAX;
 
+/// The recall ring around an Attack wave's march path, in cells: while
+/// one Attack-stance group advances on its map-wide hostile, the idle
+/// members of the house's other `AutoReact` groups standing within this
+/// ring of the wave's centroid-to-aim line join the march. Twice the
+/// local seek ring ([`LIEUTENANT_SEEK_RADIUS`]) — a garrisoned group
+/// just off the corridor is collected (its idle members close the gap in
+/// a few seconds of walk), while a group beyond it, typically a half map
+/// away, keeps its post; wider would drag every garrison into every
+/// wave, narrower would split the corridor's actual neighbors off from
+/// it. The M27AI recall-convergence reading at this stance's seek scale.
+const LIEUTENANT_RECALL_RADIUS: i16 = 32;
+
 /// The engagement-ring notch the Attack stance adds to the location
 /// intents (`AutoReact`'s behavior is wholly stance-driven, not notched):
 /// one widen step, so an aggressive commander reaches a little further
@@ -21140,8 +21152,11 @@ pub enum LieutenantStance {
     Defend,
     /// 进攻模式: the offensive posture. `AutoReact` groups seek and press
     /// the armor-ranked best hostile in a wide ring through a latched
-    /// group focus, sustaining the engagement; location intents keep
-    /// their behavior with the engagement ring one notch wider. The
+    /// group focus, sustaining the engagement; a group whose ring is
+    /// empty marches on the map-wide hostile and recalls the idle
+    /// members of nearby other `AutoReact` groups into the wave
+    /// ([`LIEUTENANT_RECALL_RADIUS`]); location intents keep their
+    /// behavior with the engagement ring one notch wider. The
     /// player-specified default: takeover hands over troops to fight, not
     /// to stand around.
     #[default]
@@ -21186,7 +21201,10 @@ fn lieutenant_engage_radius(base: i16, stance: LieutenantStance) -> i16 {
 /// `Attack` (进攻模式) seeks and presses, one latched per-group focus
 /// (re-latched only when it falls, so the group sustains an engagement
 /// instead of yo-yoing between re-reads) collecting the armor-ranked
-/// best hostile of a wide seek ring. `AttackLocation` advance-marches on
+/// best hostile of a wide seek ring; a group reduced to marching on that
+/// map-wide hostile (the empty-ring wave) recalls the idle members of
+/// the house's other `AutoReact` groups near its path into the advance.
+/// `AttackLocation` advance-marches on
 /// its cell and piles onto the focus latched near it; `DefendLocation`
 /// holds a ring around its cell, intercepts intruders entering and walks
 /// strays back to their spread posts when the ring clears. Delegated
@@ -21257,9 +21275,11 @@ impl Lieutenant {
     }
 
     /// The pass over the house's delegated groups for this tick. Reads
-    /// the delegation registry once per group and returns at most one
-    /// order per member: the structure limbs (repair, then force-fire)
-    /// and the intent's unit limb, each paced by the member gate.
+    /// the delegation registry once per group — one more unchanged read
+    /// for the Attack wave's recall — and returns at most one order per
+    /// member: the structure limbs (repair, then force-fire), the
+    /// intent's unit limb and a recalled member's attack-move, each paced
+    /// by the member gate.
     pub fn orders(&mut self, runtime: &SimRuntime, tick: u32) -> Vec<CommandEnvelope> {
         let sim = &runtime.simulation;
         let rules = &runtime.resources.rules;
@@ -21271,6 +21291,12 @@ impl Lieutenant {
         // Diagnostic, remove once the takeover silence is named.
         let mut live_units = 0usize;
         let mut live_structures = 0usize;
+        // The tick's Attack wave, when one marches: `(wave group, wave
+        // centroid, aim cell)` — the first empty-ring advance in registry
+        // order defines it, and the recall pass after the loop walks the
+        // same snapshot collecting other `AutoReact` groups' idle
+        // members onto the path.
+        let mut wave: Option<(u32, (i16, i16), (i16, i16))> = None;
 
         for (group, members, intent) in sim.delegation().groups_of(self.house) {
             live_groups.push(group);
@@ -21442,6 +21468,12 @@ impl Lieutenant {
                                 // stands pat.
                                 let aim_cell =
                                     sim.entities().get(aim).map(entity_cell).unwrap_or(anchor);
+                                // The first marching wave of the pass is
+                                // the convergence anchor; later ones keep
+                                // their own advance.
+                                if wave.is_none() {
+                                    wave = Some((group, anchor, aim_cell));
+                                }
                                 for &member in &units {
                                     // The badly wounded leave the wave
                                     // the way they leave a held line.
@@ -21550,6 +21582,13 @@ impl Lieutenant {
                 }
             }
         }
+        // Reinforcement convergence: a wave on the march recalls the
+        // idle members of the house's other `AutoReact` groups standing
+        // near its path (the M27AI reading) — pure pass logic, the
+        // registry is only read again.
+        if let Some((wave_group, start, aim_cell)) = wave {
+            self.recall_to_wave(&mut commands, sim, wave_group, start, aim_cell, tick);
+        }
         // A revoked group leaves no pinned books behind.
         self.focus.retain(|group, _| live_groups.contains(group));
         // Diagnostic, remove once the takeover silence is named: while any
@@ -21631,6 +21670,69 @@ impl Lieutenant {
             target_rx: post.0,
             target_ry: post.1,
         });
+    }
+
+    /// Reinforcement convergence (the M27AI recall-convergence reading):
+    /// while the [`LieutenantStance::Attack`] wave from the empty-ring
+    /// advance marches on its map-wide hostile, every idle member of the
+    /// house's *other* `AutoReact` groups standing within
+    /// [`LIEUTENANT_RECALL_RADIUS`] of the wave's centroid-to-aim path
+    /// joins it — each with its own attack-move to its own spread post at
+    /// the aim, paced by the member gate. Location intents keep their own
+    /// behavior: an `AttackLocation` already marches on its cell and a
+    /// `DefendLocation` never leaves its ring, so neither is recallable,
+    /// and the wave group itself is skipped (its pass just ran). The
+    /// registry is only read — the same `groups_of` snapshot this pass
+    /// already walked, in the same deterministic order.
+    fn recall_to_wave(
+        &mut self,
+        commands: &mut Vec<Command>,
+        sim: &vera20k_core::sim::world::Simulation,
+        wave_group: u32,
+        start: (i16, i16),
+        aim_cell: (i16, i16),
+        tick: u32,
+    ) {
+        for (group, members, intent) in sim.delegation().groups_of(self.house) {
+            if group == wave_group || !matches!(intent, DelegationIntent::AutoReact) {
+                continue;
+            }
+            for &member in members {
+                let Some(entity) = sim.entities().get(member) else {
+                    continue;
+                };
+                // The same live-owned-unit read the group pass makes:
+                // structures never march and dead or revoked ids draw
+                // nothing.
+                if entity.owner() != self.house
+                    || entity.lifecycle.in_limbo()
+                    || !entity.lifecycle.object_alive()
+                    || entity.category() == vera20k_core::map::entities::EntityCategory::Structure
+                {
+                    continue;
+                }
+                // Idle members only: a member already fighting or
+                // marching stays where its own group put it, and the gate
+                // keeps a member its own pass just ordered from being
+                // re-pointed here.
+                if !self.due_idle(sim, member, tick) {
+                    continue;
+                }
+                if !within_wave_path(start, aim_cell, entity_cell(entity), LIEUTENANT_RECALL_RADIUS)
+                {
+                    continue;
+                }
+                let post = spread_post(sim, aim_cell, member);
+                self.gate_order(member, tick);
+                commands.push(Command::AttackMove {
+                    entity_id: member,
+                    target: None,
+                    destination: Some(vera20k_core::sim::combat::TargetKind::Cell(
+                        post.0, post.1,
+                    )),
+                });
+            }
+        }
     }
 
     /// Whether `member` may take an order this tick (the standing
@@ -21846,6 +21948,33 @@ fn within_ring(anchor: (i16, i16), cell: (i16, i16), radius: i16) -> bool {
     dx * dx + dy * dy <= i32::from(radius) * i32::from(radius)
 }
 
+/// Whether `cell` stands within Euclidean `radius` of the wave's march
+/// path — the segment `start`–`end` the recall reads — the projection
+/// clamped to the segment's ends, all integer arithmetic (the
+/// deterministic squared-distance shape [`within_ring`] shares). A
+/// degenerate segment (`start == end`) reads as a ring around it.
+fn within_wave_path(start: (i16, i16), end: (i16, i16), cell: (i16, i16), radius: i16) -> bool {
+    let (ax, ay) = (i32::from(start.0), i32::from(start.1));
+    let (bx, by) = (i32::from(end.0), i32::from(end.1));
+    let (px, py) = (i32::from(cell.0), i32::from(cell.1));
+    let (dx, dy) = (bx - ax, by - ay);
+    let length_sq = dx * dx + dy * dy;
+    // The projection parameter as an integer share of the squared
+    // length, clamped to the segment; zero-length falls back to `start`.
+    let along = if length_sq == 0 {
+        0
+    } else {
+        ((px - ax) * dx + (py - ay) * dy).clamp(0, length_sq)
+    };
+    let (cx, cy) = if length_sq == 0 {
+        (ax, ay)
+    } else {
+        (ax + dx * along / length_sq, ay + dy * along / length_sq)
+    };
+    let (ex, ey) = (px - cx, py - cy);
+    ex * ex + ey * ey <= i32::from(radius) * i32::from(radius)
+}
+
 /// The spread post `member` holds around `anchor`: the shared fan-out
 /// offsets picked by entity id (the standing limbs' spread read), clamped
 /// onto the map with `anchor` as the fallback.
@@ -21875,7 +22004,8 @@ mod tests {
         ENEMY_BARRACKS_TYPES, ENEMY_REFINERY_TYPES, ENTRANCE_POST_MAX, ENTRANCE_POST_MIN,
         EXPANSION_MIN_DISTANCE, FACTORY_BUILDOUT, FLOATER_COUNTER_THREATS, FLOATER_TYPES,
         LIEUTENANT_AUTOREACT_RADIUS, LIEUTENANT_DEFEND_RADIUS, LIEUTENANT_FOCUS_RADIUS,
-        LIEUTENANT_REORDER_TICKS, LIEUTENANT_STANCE_RADIUS_NOTCH, Lieutenant, LieutenantStance,
+        LIEUTENANT_RECALL_RADIUS, LIEUTENANT_REORDER_TICKS, LIEUTENANT_STANCE_RADIUS_NOTCH,
+        Lieutenant, LieutenantStance,
         OPENINGS,
         ORE_ENEMY_DIRECTION_BIAS, PlacementRoute, ROLE_SHARE_BASE, ROLE_SHARE_BOOST, Role,
         RosterEntry, SuperAi, SuperAiDifficulty, TECH_BUILDING_TYPES, UNLIMITED_WALLET_FLOOR,
@@ -21883,7 +22013,7 @@ mod tests {
         capture_priority_rank, enemy_direction_bias, entrance_choke_cell, factory_quota,
         find_defense_site_around, foundation_keeps_gap, ground_per_yard_quota, infer_tier,
         lieutenant_engage_radius, lieutenant_target_rank, nearest_connected_target, rally_anchor,
-        spy_infiltration_rank, tech_bank_short, wall_ring_cells,
+        spy_infiltration_rank, tech_bank_short, wall_ring_cells, within_wave_path,
     };
     use vera20k_core::sim::intern::InternedId;
     use vera20k_core::sim::runtime::SimRuntime;
@@ -29713,8 +29843,8 @@ mod tests {
     // The Lieutenant's sim-facing pass needs the engine's delegation
     // registry, which its own tests cannot build here; what is testable
     // without a harness is the decision surface around it: the stance
-    // bookkeeping, the stance's ring table, the member gate and the
-    // armor ranking.
+    // bookkeeping, the stance's ring table, the member gate, the armor
+    // ranking and the wave recall's path ring.
 
     #[test]
     fn lieutenant_stance_defaults_to_attack_and_switches() {
@@ -29782,5 +29912,27 @@ mod tests {
             lieutenant_target_rank(EntityCategory::Structure)
                 < lieutenant_target_rank(EntityCategory::Infantry)
         );
+    }
+
+    #[test]
+    fn wave_path_ring_clamps_to_the_segment_and_holds_the_radius() {
+        // The recall's pure geometry at the real radius. On the
+        // horizontal path, and at a lateral offset inside the ring.
+        assert!(within_wave_path((0, 0), (100, 0), (50, 0), LIEUTENANT_RECALL_RADIUS));
+        assert!(within_wave_path((0, 0), (100, 0), (50, 20), LIEUTENANT_RECALL_RADIUS));
+        assert!(!within_wave_path((0, 0), (100, 0), (50, 40), LIEUTENANT_RECALL_RADIUS));
+        // Past the far end the projection clamps to it: 30 cells beyond
+        // is collected, 40 is not — a group behind the aim is not
+        // marched backward onto the wave.
+        assert!(within_wave_path((0, 0), (100, 0), (130, 0), LIEUTENANT_RECALL_RADIUS));
+        assert!(!within_wave_path((0, 0), (100, 0), (140, 0), LIEUTENANT_RECALL_RADIUS));
+        // The same on a diagonal: the midpoint lies on it, and (40, 60)
+        // clamps to the (30, 40) end (~22 cells off, inside).
+        assert!(within_wave_path((0, 0), (30, 40), (15, 20), LIEUTENANT_RECALL_RADIUS));
+        assert!(within_wave_path((0, 0), (30, 40), (40, 60), LIEUTENANT_RECALL_RADIUS));
+        // A degenerate segment (start == end) reads as the plain ring
+        // around it.
+        assert!(within_wave_path((10, 10), (10, 10), (42, 10), LIEUTENANT_RECALL_RADIUS));
+        assert!(!within_wave_path((10, 10), (10, 10), (43, 10), LIEUTENANT_RECALL_RADIUS));
     }
 }
