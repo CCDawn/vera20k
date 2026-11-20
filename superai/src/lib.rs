@@ -21104,8 +21104,9 @@ const LIEUTENANT_SEEK_RADIUS: i16 = 24;
 /// whole map. An attack order that idles because nothing hostile stands
 /// within 24 cells is a stance that never attacks on a sparse map, so an
 /// empty ring widens to the armor-ranked best hostile anywhere and the
-/// group marches on it. `i16::MAX` squared still fits the `i32` distance
-/// compare in `best_hostile_near`.
+/// group attack-marches onto spread posts around it — re-picked each
+/// pass, so a fallen hostile retargets on its own. `i16::MAX` squared
+/// still fits the `i32` distance compare in `best_hostile_near`.
 const LIEUTENANT_MAP_SEEK_RADIUS: i16 = i16::MAX;
 
 /// The engagement-ring notch the Attack stance adds to the location
@@ -21368,32 +21369,18 @@ impl Lieutenant {
                     };
                     match self.stance {
                         LieutenantStance::Defend => {
-                            // Pull the badly wounded back first — a
-                            // deliberate interrupt, so it rides the gate
-                            // alone (an idle check would keep a fighting
-                            // hull in the fire).
+                            // Pull the badly wounded back first — the
+                            // gate-riding interrupt the shared helper
+                            // owns.
                             for &member in &units {
-                                if !self.due(member, tick) {
-                                    continue;
-                                }
-                                let Some(entity) = sim.entities().get(member) else {
-                                    continue;
-                                };
-                                if SuperAi::health_fraction(
+                                self.pull_back_wounded(
+                                    &mut commands,
                                     rules,
-                                    sim.interner().resolve(entity.type_ref()),
-                                    entity,
-                                ) >= LIEUTENANT_PULLBACK_FRACTION
-                                {
-                                    continue;
-                                }
-                                let post = spread_post(sim, anchor, member);
-                                self.gate_order(member, tick);
-                                commands.push(Command::Move {
-                                    entity_id: member,
-                                    target_rx: post.0,
-                                    target_ry: post.1,
-                                });
+                                    sim,
+                                    member,
+                                    anchor,
+                                    tick,
+                                );
                             }
                             // Light local pressure: the armor-ranked best
                             // hostile inside the centroid ring draws
@@ -21435,23 +21422,52 @@ impl Lieutenant {
                             // collects the armor-ranked best hostile of
                             // the wide seek ring and every due member
                             // sustain-engages it — mutual focus fire, no
-                            // re-read churn while the target stands. An
-                            // empty ring widens to the whole map: the
-                            // stance is an order to advance, so the group
-                            // marches on the best hostile anywhere rather
-                            // than idling on a sparse map.
-                            let sought = self
-                                .latch_focus(sim, group, anchor, LIEUTENANT_SEEK_RADIUS)
-                                .or_else(|| {
-                                    self.latch_focus(
-                                        sim,
-                                        group,
-                                        anchor,
-                                        LIEUTENANT_MAP_SEEK_RADIUS,
-                                    )
-                                });
-                            if let Some((target, _)) = sought {
+                            // re-read churn while the target stands.
+                            if let Some((target, _)) =
+                                self.latch_focus(sim, group, anchor, LIEUTENANT_SEEK_RADIUS)
+                            {
                                 self.order_members_onto(&mut commands, sim, &units, target, tick);
+                            } else if let Some(aim) = self
+                                .best_hostile_near(sim, anchor, LIEUTENANT_MAP_SEEK_RADIUS, true)
+                            {
+                                // Empty ring: advance like an attack
+                                // wave. The stance is an order to march,
+                                // so the group spreads onto posts around
+                                // the best hostile anywhere — attack-move
+                                // semantics fight whatever the walk meets
+                                // and keep pushing. No latch book here:
+                                // arrivals idle into the next pass, which
+                                // re-picks, so a fallen hostile retargets
+                                // on its own. Nothing hostile anywhere
+                                // stands pat.
+                                let aim_cell =
+                                    sim.entities().get(aim).map(entity_cell).unwrap_or(anchor);
+                                for &member in &units {
+                                    // The badly wounded leave the wave
+                                    // the way they leave a held line.
+                                    self.pull_back_wounded(
+                                        &mut commands,
+                                        rules,
+                                        sim,
+                                        member,
+                                        anchor,
+                                        tick,
+                                    );
+                                    if !self.due_idle(sim, member, tick) {
+                                        continue;
+                                    }
+                                    let post = spread_post(sim, aim_cell, member);
+                                    self.gate_order(member, tick);
+                                    commands.push(Command::AttackMove {
+                                        entity_id: member,
+                                        target: None,
+                                        destination: Some(
+                                            vera20k_core::sim::combat::TargetKind::Cell(
+                                                post.0, post.1,
+                                            ),
+                                        ),
+                                    });
+                                }
                             }
                         }
                     }
@@ -21577,6 +21593,44 @@ impl Lieutenant {
                 target_id: target,
             });
         }
+    }
+
+    /// Pull one badly wounded member back to its spread post at `anchor`
+    /// with a `Move` (the Defend stance's pullback, shared with the
+    /// Attack stance's advance): a deliberate interrupt that rides the
+    /// gate alone — an idle check would keep a fighting hull in the fire.
+    /// `LIEUTENANT_PULLBACK_FRACTION` is the line, and the member that
+    /// pulls leaves this pass's gate closed to a second order.
+    fn pull_back_wounded(
+        &mut self,
+        commands: &mut Vec<Command>,
+        rules: &vera20k_core::rules::ruleset::RuleSet,
+        sim: &vera20k_core::sim::world::Simulation,
+        member: u64,
+        anchor: (i16, i16),
+        tick: u32,
+    ) {
+        if !self.due(member, tick) {
+            return;
+        }
+        let Some(entity) = sim.entities().get(member) else {
+            return;
+        };
+        if SuperAi::health_fraction(
+            rules,
+            sim.interner().resolve(entity.type_ref()),
+            entity,
+        ) >= LIEUTENANT_PULLBACK_FRACTION
+        {
+            return;
+        }
+        let post = spread_post(sim, anchor, member);
+        self.gate_order(member, tick);
+        commands.push(Command::Move {
+            entity_id: member,
+            target_rx: post.0,
+            target_ry: post.1,
+        });
     }
 
     /// Whether `member` may take an order this tick (the standing
