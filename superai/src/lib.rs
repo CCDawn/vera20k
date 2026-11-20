@@ -3374,12 +3374,46 @@ const OPENINGS: [Opening; 3] = [
     },
 ];
 
+/// The player-priority read (P3 full production takeover): whether the
+/// house's queue view holds active work in `category`. The view is
+/// [`vera20k_core::sim::production::queue_view_for_owner`] — the read the
+/// build ladder's busy gates have always run, and the one read the takeover
+/// needs: a category with any active work is already spoken for (the
+/// player's own order, or an earlier AI file), so the AI queues nothing
+/// into it this pass and only ever feeds idle capacity.
+fn queue_category_busy(
+    queue: &[vera20k_core::sim::production::QueueItemView],
+    category: vera20k_core::sim::production::ProductionCategory,
+) -> bool {
+    queue.iter().any(|item| item.queue_category == category)
+}
+
+/// The production prologue's reads (P3), shared verbatim by the combat
+/// chain's [`SuperAi::orders`] and the takeover's
+/// [`SuperAi::production_orders`]: the pinned opening table, the standing
+/// yards and the centers and anchors every production limb routes through.
+struct ProductionFrame {
+    opening: &'static Opening,
+    yard_centers: Vec<(i16, i16)>,
+    home_center: Option<(i16, i16)>,
+    expansion_center: Option<(i16, i16)>,
+    outpost_anchor: Option<(i16, i16)>,
+}
+
 /// One Super AI player bound to the house it commands.
 pub struct SuperAi {
     /// The house whose commands this player issues; the same identity a
     /// [`CommandEnvelope`]'s `owner` carries.
     house: InternedId,
     difficulty: SuperAiDifficulty,
+    /// P3 full production takeover: bound through [`Self::production_brain`]
+    /// for the commander's Lieutenant, this brain runs the production limbs
+    /// for the local human house and holds the takeover discipline — it
+    /// issues no cancel, leaves the factory rallies and the primary wheel
+    /// to the player, and queues only into an idle category. A
+    /// command-driven AI house's brain keeps `false` and behaves exactly as
+    /// before.
+    production_takeover: bool,
     /// The tick the next MCV deploy may be issued at.
     next_deploy_tick: u32,
     /// Deploy orders issued so far this game.
@@ -4003,6 +4037,7 @@ impl SuperAi {
         Self {
             house,
             difficulty,
+            production_takeover: false,
             next_deploy_tick: 0,
             deploy_attempts: 0,
             deploy_origin: None,
@@ -4247,6 +4282,225 @@ impl SuperAi {
     /// The tier this player plays at.
     pub const fn difficulty(&self) -> SuperAiDifficulty {
         self.difficulty
+    }
+
+    /// P3 full production takeover: bind a production brain to `house` for
+    /// the commander's Lieutenant. It serves [`Self::production_orders`]
+    /// only — the combat limbs never run for the human house — at `Fair`'s
+    /// pure decisions with zero subsidy: the house's own economy pays for
+    /// everything queued, and the takeover discipline
+    /// ([`Self::production_takeover`]) is armed.
+    pub fn production_brain(house: InternedId) -> Self {
+        let mut brain = Self::new(house, SuperAiDifficulty::Fair);
+        brain.production_takeover = true;
+        brain
+    }
+
+    /// P3 full production takeover: the production limbs of [`Self::orders`]
+    /// alone — placement, then the build ladder and its unit queues — for a
+    /// house whose combat the commander's Lieutenant drives. Bind through
+    /// [`Self::production_brain`]: a takeover brain issues no cancel, skips
+    /// the production-side steering a human player owns (the factory
+    /// rallies, the primary-factory wheel) and queues only into a category
+    /// whose queue is idle ([`queue_category_busy`] — the player's own
+    /// queued work always wins). Disarmed, the Lieutenant stops calling and
+    /// already-queued work finishes through the engine.
+    pub fn production_orders(&mut self, runtime: &SimRuntime, tick: u32) -> Vec<CommandEnvelope> {
+        self.now_tick = tick;
+        let at = runtime.simulation.session().tick() + 1;
+        let owner = runtime
+            .simulation
+            .interner()
+            .resolve(self.house)
+            .to_string();
+        let Some(ProductionFrame {
+            opening,
+            yard_centers,
+            home_center,
+            expansion_center: _,
+            outpost_anchor,
+        }) = self.production_frame(runtime, tick)
+        else {
+            return Vec::new();
+        };
+        let placed = self.place_ready_buildings(runtime, opening, &owner, home_center, tick, at);
+        if !placed.is_empty() {
+            return placed;
+        }
+        self.build_ladder_pass(
+            runtime,
+            opening,
+            &owner,
+            &yard_centers,
+            home_center,
+            outpost_anchor,
+            tick,
+            at,
+        )
+    }
+
+    /// The production prologue (P3): the pinned opening, the once-per-game
+    /// superweapon latches, the standing yards, the centers and anchors and
+    /// the expansion survey — the reads [`Self::orders`]' combat chain and
+    /// the takeover's [`Self::production_orders`] must consume identically,
+    /// so they live once here. `None` while no yard has ever pinned an
+    /// opening: both callers stay silent, the way [`Self::orders`] always
+    /// has (a takeover limb never deploys a human player's MCV to stand a
+    /// yard — the player drives it).
+    fn production_frame(&mut self, runtime: &SimRuntime, tick: u32) -> Option<ProductionFrame> {
+        let sim = &runtime.simulation;
+        let rules = &runtime.resources.rules;
+        // The opening resolves through a standing yard and is pinned on
+        // first sight: a base whose every yard later fell (razed, sold,
+        // captured) must keep speaking through the pinned table, because
+        // `opening()` answers `None` without a yard and a silent pass would
+        // freeze the whole house while its units and factories still stood
+        // (observed: two owners 100% silent from tick ~15000 — the "green
+        // freeze"). The building limbs no-op on their own without a yard:
+        // the ladder's first gate is the yard's own structure center, the
+        // placement branch has nothing ready, the queues starve out.
+        if self.pinned_opening.is_none()
+            && let Some(resolved) = self.opening(sim)
+        {
+            self.pinned_opening = Some(resolved);
+        }
+        let opening = self.pinned_opening?;
+        // The ladder's superweapon rungs are once-per-game each: remember
+        // the supers standing, so a razed storm never rebuilds (see the
+        // ladder walk for the starvation that motivated the latch) and the
+        // second super's rung opens on the first one having stood.
+        if self.count_structures_of_type(sim, opening.super_weapon_building) >= 1 {
+            self.sw_ever_stood = true;
+        }
+        if self.count_structures_of_type(sim, opening.second_super_weapon_building) >= 1 {
+            self.sw2_ever_stood = true;
+        }
+        // The late-power override is once-per-match the same way: a reactor
+        // that stood once never re-arms it.
+        if let Some(reactor) = opening.nuclear_reactor
+            && self.count_structures_of_type(sim, reactor) >= 1
+        {
+            self.nuclear_ever_stood = true;
+        }
+
+        // The standing yards (Layer 2): the first in the substrate's stable
+        // order is the home base every legacy ring scan centers on; once a
+        // second yard stands, the one furthest from home — or nearest the
+        // expansion MCV's latched field, when that walk is still armed — is
+        // the expansion base the growth limbs route to. The home cell pins
+        // while a yard stands (the survival path reads the pin after the
+        // last yard falls), and the engine's own base centre — the newest
+        // yard, the cell every yard deploy moves `base_center` to and
+        // regroups the whole army on — pins beside it so the recall and
+        // the poster bias home where the engine's streams already go.
+        let yard_centers = self.own_yard_centers(sim, opening);
+        if let Some(&home) = yard_centers.first() {
+            self.pinned_home = Some(home);
+        }
+        if let Some(&newest) = yard_centers.last() {
+            self.engine_home = Some(newest);
+        }
+        let home_center = self
+            .structure_center(sim, opening.construction_yard)
+            .or(self.pinned_home);
+        let expansion_center = if yard_centers.len() >= 2 {
+            match self.expansion2_site {
+                // Chebyshev with both axes absolute: the old chain took the
+                // absolute value of the max instead of the y difference, so
+                // a yard north of its field was mis-judged and one owner's
+                // wheel toggled between two home factories (observed).
+                Some(site) => yard_centers.iter().copied().min_by_key(|cell| {
+                    (cell.0 - site.0 as i16)
+                        .abs()
+                        .max((cell.1 - site.1 as i16).abs())
+                }),
+                None => {
+                    let home = home_center.unwrap_or(yard_centers[0]);
+                    yard_centers
+                        .iter()
+                        .copied()
+                        .max_by_key(|cell| (cell.0 - home.0).abs().max((cell.1 - home.1).abs()))
+                }
+            }
+        } else {
+            None
+        };
+        // The outpost anchor (P1): the expansion yard once two stand, else
+        // the remote refinery's own cell once it stands at the expansion
+        // distance — the forward base the outpost production limbs and the
+        // placement router feed before a second yard ever lands.
+        let outpost_anchor = expansion_center.or_else(|| {
+            home_center.and_then(|home| {
+                self.own_structures(sim).into_iter().find_map(|(id, name)| {
+                    (name == opening.refinery)
+                        .then(|| sim.entities().get(id))
+                        .flatten()
+                        .map(|entity| (entity.position.rx() as i16, entity.position.ry() as i16))
+                        .filter(|cell| {
+                            (cell.0 - home.0).abs().max((cell.1 - home.1).abs())
+                                >= EXPANSION_MIN_DISTANCE
+                        })
+                })
+            })
+        });
+        // The expansion survey and its proof latch: pure observations,
+        // hoisted outside the building walk's `any_tank` gate — a window
+        // with every tank dead must not blind the base to a remote
+        // refinery that stood and fell while the growth block never ran
+        // (observed: the census saw the refinery; the latch never did,
+        // and the whole expansion froze behind it).
+        if self.expansion_site.is_none()
+            && !self.remote_refinery_stood
+            && tick >= self.survey_due
+            && let Some(home) = home_center
+            && self.count_structures_of_type(sim, opening.refinery) >= REFINERY_TARGET
+            && opening.harvester.is_none_or(|miner| {
+                self.count_units_of_type(sim, miner) >= HARVESTER_TARGET.max(REFINERY_TARGET * 2)
+            })
+        {
+            // Ore drifts with ore_growth, but a latched field regrows as
+            // fast as it depletes — the pick stays good enough for one
+            // refinery's lifetime. The refinery itself is the validating
+            // structure: the field must host its foundation, or the
+            // placement the ladder later attempts has nothing to land on.
+            self.expansion_site = self.best_ore_field(
+                sim,
+                rules,
+                runtime.resources.rules.overlay_registry(),
+                home,
+                None,
+                Some(opening.refinery),
+            );
+            if self.expansion_site.is_none() {
+                self.survey_due = tick + SURVEY_RETRY_TICKS;
+            }
+        }
+        // A refinery standing at the expansion distance completes the
+        // first expansion: its FreeUnit miner spawns beside it and the
+        // native scan-and-dock machinery runs the remote economy with no
+        // further orders from this branch.
+        if self.expansion_site.is_some()
+            && !self.remote_refinery_stood
+            && let Some(home) = home_center
+            && self.own_structures(sim).iter().any(|(id, name)| {
+                name == opening.refinery
+                    && sim.entities().get(*id).is_some_and(|entity| {
+                        (entity.position.rx() as i16 - home.0)
+                            .abs()
+                            .max((entity.position.ry() as i16 - home.1).abs())
+                            >= EXPANSION_MIN_DISTANCE
+                    })
+            })
+        {
+            self.remote_refinery_stood = true;
+        }
+        Some(ProductionFrame {
+            opening,
+            yard_centers,
+            home_center,
+            expansion_center,
+            outpost_anchor,
+        })
     }
 
     /// The commands this player issues for the frame after `tick`.
@@ -4509,114 +4763,27 @@ impl SuperAi {
                 self.mcv_abandoned.remove(&mcv);
             }
         }
-        // Everything below the deploy speaks through the side's opening,
-        // which resolves through the standing yard — the branch above is
-        // what stands it. The resolution is pinned on first sight: a base
-        // whose every yard later fell (razed, sold, captured) must keep
-        // speaking through the pinned table, because `opening()` answers
-        // `None` without a yard and the old early return silenced the
-        // whole house while its units and factories still stood (observed:
-        // two owners 100% silent from tick ~15000 — the "green freeze").
-        // The building limbs below no-op on their own without a yard: the
-        // ladder's first gate is the yard's own structure center, the
-        // placement branch has nothing ready, the queues starve out.
-        if self.pinned_opening.is_none()
-            && let Some(resolved) = self.opening(sim)
-        {
-            self.pinned_opening = Some(resolved);
-        }
-        let Some(opening) = self.pinned_opening else {
+        // The production frame (P3): the pinned opening, the once-per-game
+        // superweapon latches, the standing yards, the centers and anchors
+        // and the expansion survey moved verbatim into
+        // [`Self::production_frame`] — one owner the combat chain and the
+        // takeover's [`Self::production_orders`] both read. `None` while no
+        // yard has ever pinned an opening: the pass stays silent exactly as
+        // this chain always has.
+        let Some(ProductionFrame {
+            opening,
+            yard_centers,
+            home_center,
+            expansion_center,
+            outpost_anchor,
+        }) = self.production_frame(runtime, tick)
+        else {
             return Vec::new();
         };
         // The defense telemetry row rides ahead of every branch that can
         // return early: an adopted house prints its posture every
         // [`DEFENSE_TELEMETRY_TICKS`] regardless of what the frame did.
         self.defense_telemetry(sim, rules, opening, tick);
-        // The ladder's superweapon rungs are once-per-game each: remember
-        // the supers standing, so a razed storm never rebuilds (see the
-        // walk below for the starvation that motivated the latch) and the
-        // second super's rung opens on the first one having stood.
-        if self.count_structures_of_type(sim, opening.super_weapon_building) >= 1 {
-            self.sw_ever_stood = true;
-        }
-        if self.count_structures_of_type(sim, opening.second_super_weapon_building) >= 1 {
-            self.sw2_ever_stood = true;
-        }
-        // The late-power override is once-per-match the same way: a reactor
-        // that stood once never re-arms it.
-        if let Some(reactor) = opening.nuclear_reactor
-            && self.count_structures_of_type(sim, reactor) >= 1
-        {
-            self.nuclear_ever_stood = true;
-        }
-
-        // The expansion survey and its proof latch: pure observations,
-        // hoisted outside the building walk's `any_tank` gate — a window
-        // with every tank dead must not blind the base to a remote
-        // refinery that stood and fell while the growth block never ran
-        // (observed: the census saw the refinery; the latch never did,
-        // and the whole expansion froze behind it).
-        //
-        // The standing yards (Layer 2): the first in the substrate's stable
-        // order is the home base every legacy ring scan centers on; once a
-        // second yard stands, the one furthest from home — or nearest the
-        // expansion MCV's latched field, when that walk is still armed — is
-        // the expansion base the growth limbs route to. The home cell pins
-        // while a yard stands (the survival path reads the pin after the
-        // last yard falls), and the engine's own base centre — the newest
-        // yard, the cell every yard deploy moves `base_center` to and
-        // regroups the whole army on — pins beside it so the recall and
-        // the poster bias home where the engine's streams already go.
-        let yard_centers = self.own_yard_centers(sim, opening);
-        if let Some(&home) = yard_centers.first() {
-            self.pinned_home = Some(home);
-        }
-        if let Some(&newest) = yard_centers.last() {
-            self.engine_home = Some(newest);
-        }
-        let home_center = self
-            .structure_center(sim, opening.construction_yard)
-            .or(self.pinned_home);
-        let expansion_center = if yard_centers.len() >= 2 {
-            match self.expansion2_site {
-                // Chebyshev with both axes absolute: the old chain took the
-                // absolute value of the max instead of the y difference, so
-                // a yard north of its field was mis-judged and one owner's
-                // wheel toggled between two home factories (observed).
-                Some(site) => yard_centers.iter().copied().min_by_key(|cell| {
-                    (cell.0 - site.0 as i16)
-                        .abs()
-                        .max((cell.1 - site.1 as i16).abs())
-                }),
-                None => {
-                    let home = home_center.unwrap_or(yard_centers[0]);
-                    yard_centers
-                        .iter()
-                        .copied()
-                        .max_by_key(|cell| (cell.0 - home.0).abs().max((cell.1 - home.1).abs()))
-                }
-            }
-        } else {
-            None
-        };
-        // The outpost anchor (P1): the expansion yard once two stand, else
-        // the remote refinery's own cell once it stands at the expansion
-        // distance — the forward base the outpost production limbs and the
-        // placement router feed before a second yard ever lands.
-        let outpost_anchor = expansion_center.or_else(|| {
-            home_center.and_then(|home| {
-                self.own_structures(sim).into_iter().find_map(|(id, name)| {
-                    (name == opening.refinery)
-                        .then(|| sim.entities().get(id))
-                        .flatten()
-                        .map(|entity| (entity.position.rx() as i16, entity.position.ry() as i16))
-                        .filter(|cell| {
-                            (cell.0 - home.0).abs().max((cell.1 - home.1).abs())
-                                >= EXPANSION_MIN_DISTANCE
-                        })
-                })
-            })
-        });
         // The engine's yard-deploy regroup counter (Layer 3 traffic, T5 —
         // defense in depth: the engine now exempts a command-driven house
         // from `MoveGroundForcesToBase`): a yard count that rose this pass
@@ -4647,450 +4814,12 @@ impl SuperAi {
                     .collect();
             }
         }
-        if self.expansion_site.is_none()
-            && !self.remote_refinery_stood
-            && tick >= self.survey_due
-            && let Some(home) = home_center
-            && self.count_structures_of_type(sim, opening.refinery) >= REFINERY_TARGET
-            && opening.harvester.is_none_or(|miner| {
-                self.count_units_of_type(sim, miner) >= HARVESTER_TARGET.max(REFINERY_TARGET * 2)
-            })
-        {
-            // Ore drifts with ore_growth, but a latched field regrows as
-            // fast as it depletes — the pick stays good enough for one
-            // refinery's lifetime. The refinery itself is the validating
-            // structure: the field must host its foundation, or the
-            // placement the ladder later attempts has nothing to land on.
-            self.expansion_site = self.best_ore_field(
-                sim,
-                rules,
-                runtime.resources.rules.overlay_registry(),
-                home,
-                None,
-                Some(opening.refinery),
-            );
-            if self.expansion_site.is_none() {
-                self.survey_due = tick + SURVEY_RETRY_TICKS;
-            }
-        }
-        // A refinery standing at the expansion distance completes the
-        // first expansion: its FreeUnit miner spawns beside it and the
-        // native scan-and-dock machinery runs the remote economy with no
-        // further orders from this branch.
-        if self.expansion_site.is_some()
-            && !self.remote_refinery_stood
-            && let Some(home) = home_center
-            && self.own_structures(sim).iter().any(|(id, name)| {
-                name == opening.refinery
-                    && sim.entities().get(*id).is_some_and(|entity| {
-                        (entity.position.rx() as i16 - home.0)
-                            .abs()
-                            .max((entity.position.ry() as i16 - home.1).abs())
-                            >= EXPANSION_MIN_DISTANCE
-                    })
-            })
-        {
-            self.remote_refinery_stood = true;
-        }
-
-        // Place one completed building next to the construction yard. A
-        // placement the command layer keeps dropping (the ring-scan site
-        // failing admission at apply time) leaves the building ready
-        // forever, and this branch — the first return in the chain —
-        // then re-issues it every tick and starves every branch below
-        // it: a whole 24000-tick stretch ran with an empty queue, a fat
-        // wallet and no jet while some ready item soaked up every
-        // command (observed; the wave branch's `launched` list guards
-        // the same dropped-dispatch class). Three strikes on the same
-        // still-ready type pauses that type's placement so production
-        // continues; the pause lifts and placement retries.
-        let ready_stock =
-            vera20k_core::sim::production::ready_buildings_for_owner(sim, rules, &owner);
-        // A type absent from the ready stock placed or drained: its
-        // strike count starts over.
-        self.place_stuck
-            .retain(|type_id, _| ready_stock.iter().any(|item| item.type_id == *type_id));
-        self.place_pause_until.retain(|_, until| tick < *until);
-        if let Some(ready) = ready_stock
-            .iter()
-            .filter(|item| {
-                !self.place_pause_until.contains_key(&item.type_id)
-                    // The wall type stays visible through its own placement
-                    // pause, because this branch is the cancel escape's only
-                    // entry: a ready segment the filter hid while paused kept
-                    // its Defense-queue item parked forever — `building_busy`
-                    // (the queue scan in the build block below) read true,
-                    // the whole gun/ladder/wall block stood down, and the
-                    // segment sat there past every pause lifting. The pause
-                    // still holds the placement — the wall arm below answers
-                    // a paused type with the cancel — so the wedge drains
-                    // instead of re-issuing refused placements.
-                    || opening
-                        .wall
-                        .is_some_and(|wall| sim.interner().get(wall) == Some(item.type_id))
-                    // An outpost-intent item (P3) takes the same cancel
-                    // escape: its ring never falls back home, so a paused
-                    // one is a certain cancel, never a wedge. A fort intent
-                    // keeps the home fallback below, so it stays out of the
-                    // escape like any home item.
-                    || self
-                        .placement_intent
-                        .is_some_and(|(intent, route)| {
-                            intent == item.type_id && route == PlacementRoute::Expansion
-                        })
-            })
-            .last()
-            && let Some(ty) = rules.object(sim.interner().resolve(ready.type_id))
-            // Routing, in order: the first expansion's refinery may still
-            // route around its latched far ore field — but only once a yard
-            // stands near that field, because the engine admits a placement
-            // only inside a friendly structure's build area and a
-            // yard-less far site wedged the ready item on OutOfBuildArea
-            // rejections. Every other expansion-intent item (the growth
-            // plan's mark, `placement_intent`) places in the expansion
-            // yard's tight, build-area-validated rings; everything else —
-            // and any expansion item whose ring scan fails — falls back to
-            // the home rings, so a ready building can never wedge the one
-            // placement slot (the old fallback's discipline, kept).
-            && let Some((rx, ry)) = {
-                let type_name = sim.interner().resolve(ready.type_id);
-                // The wall ring's placement (Layer 2.8): a ready segment
-                // goes to the ring cell [`Self::wall_next_cell`] picks —
-                // the first untried, wall-free cell on the current target's
-                // perimeter — and the cell is marked tried the moment the
-                // order issues, so a placement the engine refuses moves to
-                // the next cell next tick instead of knocking on the same
-                // one. The strike counter below still counts the refused
-                // attempts and pauses the type, so a fully blocked ring
-                // cannot soak the one-command budget. `None` after the
-                // escape pass means every ring is genuinely done (the
-                // auto-fill completed the last one under us): cancel the
-                // 100-credit segment rather than let the ready item hold
-                // the Defense factory forever.
-                if opening
-                    .wall
-                    .is_some_and(|wall| sim.interner().get(wall) == Some(ready.type_id))
-                {
-                    // A placement-paused wall is cancel-only (the ready
-                    // stock filter above let it through for exactly this):
-                    // the segment's credits are already sunk, and holding
-                    // the Defense queue wedges `building_busy` — the gun,
-                    // ladder and wall limbs all stand down behind it.
-                    if self.place_pause_until.contains_key(&ready.type_id) {
-                        return vec![CommandEnvelope::new(
-                            self.house,
-                            at,
-                            Command::CancelProductionByType {
-                                type_id: ready.type_id,
-                                all: false,
-                            },
-                        )];
-                    }
-                    match self.wall_next_cell(
-                        sim,
-                        rules,
-                        opening,
-                        runtime.resources.rules.overlay_registry(),
-                        true,
-                    ) {
-                        Some(cell) => {
-                            self.wall_cells.insert(cell);
-                            Some(cell)
-                        }
-                        None => {
-                            // The escape pass fired: every target's ring was
-                            // tried and refused, and the pass reset the
-                            // tried-cell book and re-opened the yard on the
-                            // way out. Arm the cooldown before the cancel —
-                            // without it the wall limb re-queued against the
-                            // same refusing ring next tick and each cycle
-                            // bought another 100-credit refusal. One paced
-                            // retry per [`WALL_TARGET_COOLDOWN_TICKS`]; the
-                            // queue gate holds the limb out for the span.
-                            self.wall_target_cooldown_until =
-                                tick + WALL_TARGET_COOLDOWN_TICKS;
-                            return vec![CommandEnvelope::new(
-                                self.house,
-                                at,
-                                Command::CancelProductionByType {
-                                    type_id: ready.type_id,
-                                    all: false,
-                                },
-                            )];
-                        }
-                    }
-                } else {
-                // The outpost's cancel escape (P3): an outpost-intent item
-                // whose widened ring refused every site three times is
-                // paused, and a paused one is cancel-only — the credits
-                // come back and the queue walks on, instead of the item
-                // falling back to the home rings and standing an outpost
-                // factory at home.
-                if self.place_pause_until.contains_key(&ready.type_id)
-                    && self
-                        .placement_intent
-                        .is_some_and(|(intent, route)| {
-                            intent == ready.type_id && route == PlacementRoute::Expansion
-                        })
-                {
-                    self.placement_intent = None;
-                    return vec![CommandEnvelope::new(
-                        self.house,
-                        at,
-                        Command::CancelProductionByType {
-                            type_id: ready.type_id,
-                            all: false,
-                        },
-                    )];
-                }
-                let far_site = if type_name == opening.refinery
-                    && self.expansion_site.is_some()
-                    && !self.remote_refinery_stood
-                    && self.yard_near_site(
-                        sim,
-                        opening,
-                        self.expansion_site,
-                        EXPANSION_YARD_PROXIMITY,
-                    )
-                {
-                    self.expansion_site
-                        .and_then(|(sx, sy)| {
-                            home_center.map(|home| {
-                                find_site_beyond(
-                                    sim,
-                                    rules,
-                                    runtime.resources.rules.overlay_registry(),
-                                    ty,
-                                    (sx as i16, sy as i16),
-                                    self.house,
-                                    home,
-                                    EXPANSION_MIN_DISTANCE,
-                                    // The sidebar placement's own admission:
-                                    // the engine refuses a far pick past the
-                                    // outpost yard's ring at apply time, and
-                                    // the pick re-refused until the strike
-                                    // pause lifted — the loop the owner
-                                    // filter closes.
-                                    Some(owner.as_str()),
-                                )
-                            })
-                        })
-                        .flatten()
-                } else {
-                    None
-                };
-                far_site
-                    .or_else(|| {
-                        // The naval yard's latched shoreline cell (Layer
-                        // 2.7): the survey already paid for the ring scan,
-                        // so the ready shipyard lands exactly there.
-                        // Terrain does not move, and anything that drifted
-                        // onto the cell is scattered by the placement's
-                        // own flush.
-                        if sim.interner().get(opening.naval_yard) == Some(ready.type_id) {
-                            self.naval_site
-                        } else {
-                            None
-                        }
-                    })
-                    .or_else(|| {
-                    // The expansion routing: the first expansion's refinery
-                    // (before its remote latch arms, with the second yard
-                    // already standing) and anything the growth plan marked
-                    // for the outpost. The remote foundation must itself
-                    // keep the expansion distance from home — the ring scan
-                    // starts at the field and can pull a foundation toward
-                    // home, and a refinery inside the distance never arms
-                    // the second-base chain behind it. The anchor is the
-                    // outpost's (P1): the expansion yard, else the remote
-                    // refinery's cell.
-                    let expansion_route = outpost_anchor.filter(|_| {
-                        (type_name == opening.refinery
-                            && self.expansion_site.is_some()
-                            && !self.remote_refinery_stood)
-                            || self
-                                .placement_intent
-                                .is_some_and(|(intent_type, route)| {
-                                    intent_type == ready.type_id
-                                        && route == PlacementRoute::Expansion
-                                })
-                    });
-                    match expansion_route {
-                        Some(center) => {
-                            // No home fallback (P3): an outpost production
-                            // building that cannot land in its own ring
-                            // widens the ring once, and a still-refusing
-                            // neighborhood counts a strike toward the pause
-                            // and the cancel escape above — the old fallback
-                            // stood the outpost's factory at home and the
-                            // outpost never produced.
-                            let site = find_site_around_capped(
-                                sim,
-                                rules,
-                                runtime.resources.rules.overlay_registry(),
-                                ty,
-                                center,
-                                self.house,
-                                Some(owner.as_str()),
-                                EXPANSION_SITE_RADIUS,
-                            )
-                            .or_else(|| {
-                                find_site_around_capped(
-                                    sim,
-                                    rules,
-                                    runtime.resources.rules.overlay_registry(),
-                                    ty,
-                                    center,
-                                    self.house,
-                                    Some(owner.as_str()),
-                                    EXPANSION_SITE_RADIUS * 2,
-                                )
-                            });
-                            if site.is_none() {
-                                let stuck = self.place_stuck.entry(ready.type_id).or_insert(0);
-                                *stuck += 1;
-                                if *stuck >= PLACE_STRIKES {
-                                    self.place_stuck.remove(&ready.type_id);
-                                    self.place_pause_until
-                                        .insert(ready.type_id, tick + PLACE_PAUSE_TICKS);
-                                }
-                            }
-                            site
-                        }
-                        None => {
-                            // The fort route (D2-B): a defense gun the fort
-                            // program queued scans the weighted rings around
-                            // its own anchor — the bearing it stands on is
-                            // the aim and the approach line the tower
-                            // covers, exactly the home gun route's shape
-                            // centered on the fort instead of the yard.
-                            let intent_route = self
-                                .placement_intent
-                                .and_then(|(intent_type, route)| {
-                                    (intent_type == ready.type_id).then_some(route)
-                                });
-                            match intent_route {
-                                Some(PlacementRoute::Fort { anchor, spawn }) => {
-                                    let axis = Some((anchor, spawn));
-                                    // The corridor anchors sit past the
-                                    // yards' ring: the scan keeps its
-                                    // candidates inside the build area the
-                                    // laddered stones carry, so the ready
-                                    // gun never storms the place-strike
-                                    // counter against ground the area
-                                    // cannot touch.
-                                    find_defense_site_around_in_area(
-                                        sim,
-                                        rules,
-                                        runtime.resources.rules.overlay_registry(),
-                                        ty,
-                                        anchor,
-                                        self.house,
-                                        Some(spawn),
-                                        axis,
-                                        Some(owner.as_str()),
-                                    )
-                                    // A packed field keeps the uniform
-                                    // walk's degraded pass — a gun at home
-                                    // beats a canceled gun. The owner filter
-                                    // keeps the degraded pass inside the
-                                    // BaseNormal ring: an ungated fallback
-                                    // answered candidates the engine refuses
-                                    // for real (President22's 433-place
-                                    // reject storm on a ring-saturated
-                                    // start area).
-                                    .or_else(|| {
-                                        home_center.and_then(|home| {
-                                            find_site_around_capped(
-                                                sim,
-                                                rules,
-                                                runtime.resources.rules.overlay_registry(),
-                                                ty,
-                                                home,
-                                                self.house,
-                                                Some(owner.as_str()),
-                                                SITE_SEARCH_RADIUS,
-                                            )
-                                        })
-                                    })
-                                }
-                                route => home_center.and_then(|home| {
-                                    // The gun route (B2): a defense gun the
-                                    // gun limb queued (the placement intent's
-                                    // home mark) scans the enemy-facing
-                                    // weighted rings — the traffic axis's aim
-                                    // is the threat bearing, and the axis
-                                    // itself the approach line the tower
-                                    // covers. Every other home item keeps the
-                                    // uniform ring.
-                                    let gun_intent =
-                                        matches!(route, Some(PlacementRoute::Home));
-                                    if gun_intent {
-                                        find_defense_site_around(
-                                            sim,
-                                            rules,
-                                            runtime.resources.rules.overlay_registry(),
-                                            ty,
-                                            home,
-                                            self.house,
-                                            self.traffic_axis.map(|(_, aim)| aim),
-                                            self.traffic_axis,
-                                        )
-                                        // A packed field keeps the uniform
-                                        // walk's degraded pass — a gun at
-                                        // home beats a canceled gun. The
-                                        // owner filter keeps the degraded
-                                        // pass inside the BaseNormal ring
-                                        // (same reason as the fort
-                                        // fallback above).
-                                        .or_else(|| {
-                                            find_site_around_capped(
-                                                sim,
-                                                rules,
-                                                runtime.resources.rules.overlay_registry(),
-                                                ty,
-                                                home,
-                                                self.house,
-                                                Some(owner.as_str()),
-                                                SITE_SEARCH_RADIUS,
-                                            )
-                                        })
-                                    } else {
-                                        find_site_around_capped(
-                                            sim,
-                                            rules,
-                                            runtime.resources.rules.overlay_registry(),
-                                            ty,
-                                            home,
-                                            self.house,
-                                            Some(owner.as_str()),
-                                            SITE_SEARCH_RADIUS,
-                                        )
-                                    }
-                                }),
-                            }
-                        }
-                    }
-                })
-                }
-            }
-        {
-            let stuck = self.place_stuck.entry(ready.type_id).or_insert(0);
-            *stuck += 1;
-            if *stuck >= PLACE_STRIKES {
-                self.place_stuck.remove(&ready.type_id);
-                self.place_pause_until
-                    .insert(ready.type_id, tick + PLACE_PAUSE_TICKS);
-            }
-            return vec![CommandEnvelope::new(
-                self.house,
-                at,
-                Command::PlaceReadyBuilding {
-                    type_id: ready.type_id,
-                    rx,
-                    ry,
-                },
-            )];
+        // The placement limb (P3): the ready-building pass moved verbatim
+        // into [`Self::place_ready_buildings`], so the takeover's
+        // [`Self::production_orders`] runs the same body.
+        let placed = self.place_ready_buildings(runtime, opening, &owner, home_center, tick, at);
+        if !placed.is_empty() {
+            return placed;
         }
 
         // The superweapon suite (W6). The lobby toggle already gates the
@@ -6806,6 +6535,55 @@ impl SuperAi {
             }
         }
 
+        // The build ladder (P3): the pass moved verbatim into
+        // [`Self::build_ladder_pass`], so the takeover's
+        // [`Self::production_orders`] runs the same body — power, economy,
+        // defense and the unit queues, with the pacing and credit checks.
+        let ladder = self.build_ladder_pass(
+            runtime,
+            opening,
+            &owner,
+            &yard_centers,
+            home_center,
+            outpost_anchor,
+            tick,
+            at,
+        );
+        if !ladder.is_empty() {
+            return ladder;
+        }
+        Vec::new()
+    }
+
+    /// The build ladder's pass (P3 extraction): the walk the combat chain's
+    /// [`Self::orders`] ends with — the power preemption, the wall ring, the
+    /// gun quotas, the opening-to-expansion ladder and the vehicle,
+    /// infantry and aircraft queues, each with its existing pacing and
+    /// credit checks. One owner: [`Self::orders`] and the takeover's
+    /// [`Self::production_orders`] both consume this method. A takeover
+    /// brain ([`Self::production_takeover`]) runs the same limbs minus the
+    /// production-side steering a human player owns — the economy-abandon
+    /// cancel, the factory rallies and the primary-factory wheel — and
+    /// never cancels.
+    #[allow(clippy::too_many_arguments)]
+    fn build_ladder_pass(
+        &mut self,
+        runtime: &SimRuntime,
+        opening: &'static Opening,
+        owner: &str,
+        yard_centers: &[(i16, i16)],
+        home_center: Option<(i16, i16)>,
+        outpost_anchor: Option<(i16, i16)>,
+        tick: u32,
+        at: u32,
+    ) -> Vec<CommandEnvelope> {
+        let sim = &runtime.simulation;
+        let rules = &runtime.resources.rules;
+        // The ready stock read (P3): the wall limb's no-ready gate reads the
+        // same view the placement limb holds — the engine's own
+        // [`ready_buildings_for_owner`], taken for this pass.
+        let ready_stock =
+            vera20k_core::sim::production::ready_buildings_for_owner(sim, rules, owner);
         // Walk the build ladder while the building queue idles: the opening's
         // fixed five, then the expansion — each further war factory (retail
         // MultipleFactory=0.8 per extra one) with a power plant ahead of it,
@@ -6813,13 +6591,13 @@ impl SuperAi {
         // structure the enemy destroys drops the count and re-enters the
         // ladder, so the walk doubles as rebuild.
         let queue = vera20k_core::sim::production::queue_view_for_owner(sim, rules, &owner);
-        let building_busy = queue.iter().any(|item| {
-            matches!(
-                item.queue_category,
-                vera20k_core::sim::production::ProductionCategory::Building
-                    | vera20k_core::sim::production::ProductionCategory::Defense
-            )
-        });
+        let building_busy = queue_category_busy(
+            &queue,
+            vera20k_core::sim::production::ProductionCategory::Building,
+        ) || queue_category_busy(
+            &queue,
+            vera20k_core::sim::production::ProductionCategory::Defense,
+        );
         // A base with no standing refinery has no income, and nothing in
         // the building queue can replace it: an expensive item already
         // drawing the last trickle (the 5000-credit superweapon is the
@@ -6834,7 +6612,11 @@ impl SuperAi {
         // plant) while no refinery stands — but only when the wallet
         // genuinely cannot finish the item (a topped-up wallet, the
         // Unlimited tier's floor, completes anything and must keep it).
-        if self.count_structures_of_type(sim, opening.refinery) == 0 {
+        // P3 takeover: the abandon is an AI-house escape and stays one — the
+        // takeover brain never cancels, and a queued structure in the human
+        // house may be the player's own order (rule: the player's queued
+        // work always wins).
+        if !self.production_takeover && self.count_structures_of_type(sim, opening.refinery) == 0 {
             let wallet = vera20k_core::sim::production::credits_for_owner(sim, &owner);
             let is_economy = |name: &str| name == opening.refinery || name == opening.power;
             if let Some(item) = queue.iter().find(|item| {
@@ -6945,7 +6727,7 @@ impl SuperAi {
                 .into_iter()
                 .collect()
         } else {
-            yard_centers.clone()
+            yard_centers.to_vec()
         };
         let late_sink = vera20k_core::sim::production::credits_for_owner(sim, &owner)
             > LATE_SINK_CREDITS
@@ -7967,7 +7749,10 @@ impl SuperAi {
             .chain(self.pinned_home)
             .chain(outpost_anchor)
             .collect();
-        if self.defense.is_none() && !rally_anchors.is_empty() {
+        // P3 takeover: the rally correction steers where fresh output
+        // gathers — a standing order the human player owns. The takeover
+        // brain leaves every factory's rally as it stands.
+        if !self.production_takeover && self.defense.is_none() && !rally_anchors.is_empty() {
             let war_factories: Vec<(u64, (i16, i16))> = self
                 .own_structures(sim)
                 .into_iter()
@@ -8043,9 +7828,10 @@ impl SuperAi {
         // yard). The defense floor's savings hold still outranks a luxury
         // wing the same way. The wing rides its own aircraft queue, so it
         // never competes with the ground queues for factory slots.
-        let aircraft_busy = queue.iter().any(|item| {
-            item.queue_category == vera20k_core::sim::production::ProductionCategory::Aircraft
-        });
+        let aircraft_busy = queue_category_busy(
+            &queue,
+            vera20k_core::sim::production::ProductionCategory::Aircraft,
+        );
         let wing: usize = opening
             .aircraft
             .iter()
@@ -8105,21 +7891,27 @@ impl SuperAi {
         // cluster ring. The hard floor (`PRIMARY_TOGGLE_EVERY_TICKS`
         // between two toggles) keeps the limb sparse: a cheap check every
         // pass, a command at most once per floor.
-        let own_factories: Vec<(u64, (i16, i16))> = self
-            .own_structures(sim)
-            .into_iter()
-            .filter(|(_, name)| name == opening.war_factory)
-            .filter_map(|(id, _)| {
-                sim.entities().get(id).and_then(|entity| {
-                    (entity.lifecycle.object_alive() && entity.building_online()).then_some({
-                        (
-                            id,
-                            (entity.position.rx() as i16, entity.position.ry() as i16),
-                        )
+        // P3 takeover: the wheel steers which factory carries the line — a
+        // standing choice the human player owns. An empty pair reads through
+        // the wheel's own no-pair arm, so the takeover brain simply skips it.
+        let own_factories: Vec<(u64, (i16, i16))> = if self.production_takeover {
+            Vec::new()
+        } else {
+            self.own_structures(sim)
+                .into_iter()
+                .filter(|(_, name)| name == opening.war_factory)
+                .filter_map(|(id, _)| {
+                    sim.entities().get(id).and_then(|entity| {
+                        (entity.lifecycle.object_alive() && entity.building_online()).then_some({
+                            (
+                                id,
+                                (entity.position.rx() as i16, entity.position.ry() as i16),
+                            )
+                        })
                     })
                 })
-            })
-            .collect();
+                .collect()
+        };
         let main_factory = home_center.and_then(|home| {
             own_factories.iter().copied().min_by_key(|(_, pos)| {
                 (i32::from(pos.0) - i32::from(home.0))
@@ -8268,9 +8060,10 @@ impl SuperAi {
         // battle lab standing); until then the side's first tank rolls. A
         // queue entered while short on credits simply waits for the money,
         // as a native production event does.
-        let vehicle_busy = queue.iter().any(|item| {
-            item.queue_category == vera20k_core::sim::production::ProductionCategory::Vehicle
-        });
+        let vehicle_busy = queue_category_busy(
+            &queue,
+            vera20k_core::sim::production::ProductionCategory::Vehicle,
+        );
         let economy_first = opening.harvester.is_some_and(|miner| {
             // Two miners per standing dock, floored at the opening target:
             // the growth tail's refinery rule (below) builds the next dock
@@ -8539,9 +8332,10 @@ impl SuperAi {
         // The barracks stands: keep its queue on the side's basic soldier
         // until the core fills, then the same battlefield mix over the
         // infantry roster.
-        let infantry_busy = queue.iter().any(|item| {
-            item.queue_category == vera20k_core::sim::production::ProductionCategory::Infantry
-        });
+        let infantry_busy = queue_category_busy(
+            &queue,
+            vera20k_core::sim::production::ProductionCategory::Infantry,
+        );
         // The same wheel as the vehicles: core soldiers for the first
         // [`CORE_BEFORE_SPECIALISTS`] infantry slots, then every
         // [`SPECIALIST_EVERY_INFANTRY`]th slot to the mix. Two demands
@@ -8688,6 +8482,449 @@ impl SuperAi {
             }
             self.infantry_slots += 1;
             return vec![CommandEnvelope::new(self.house, at, command)];
+        }
+        Vec::new()
+    }
+
+    /// The placement limb (P3 extraction): place one completed building
+    /// next to the construction yard — the routing, the strike pauses and
+    /// the wall ring's walk, exactly the body [`Self::orders`] always ran.
+    /// One owner: the combat chain's pass and the takeover's
+    /// [`Self::production_orders`] both consume this method. The cancel
+    /// escapes stay AI-house behavior — a takeover brain
+    /// ([`Self::production_takeover`]) never cancels, so a paused ready
+    /// item sits the pass out instead (the player can place or cancel it
+    /// themselves).
+    #[allow(clippy::too_many_arguments)]
+    fn place_ready_buildings(
+        &mut self,
+        runtime: &SimRuntime,
+        opening: &'static Opening,
+        owner: &str,
+        home_center: Option<(i16, i16)>,
+        tick: u32,
+        at: u32,
+    ) -> Vec<CommandEnvelope> {
+        let sim = &runtime.simulation;
+        let rules = &runtime.resources.rules;
+        // Place one completed building next to the construction yard. A
+        // placement the command layer keeps dropping (the ring-scan site
+        // failing admission at apply time) leaves the building ready
+        // forever, and this branch — the first return in the chain —
+        // then re-issues it every tick and starves every branch below
+        // it: a whole 24000-tick stretch ran with an empty queue, a fat
+        // wallet and no jet while some ready item soaked up every
+        // command (observed; the wave branch's `launched` list guards
+        // the same dropped-dispatch class). Three strikes on the same
+        // still-ready type pauses that type's placement so production
+        // continues; the pause lifts and placement retries.
+        let ready_stock =
+            vera20k_core::sim::production::ready_buildings_for_owner(sim, rules, &owner);
+        // A type absent from the ready stock placed or drained: its
+        // strike count starts over.
+        self.place_stuck
+            .retain(|type_id, _| ready_stock.iter().any(|item| item.type_id == *type_id));
+        self.place_pause_until.retain(|_, until| tick < *until);
+        if let Some(ready) = ready_stock
+            .iter()
+            .filter(|item| {
+                !self.place_pause_until.contains_key(&item.type_id)
+                    // The wall type stays visible through its own placement
+                    // pause, because this branch is the cancel escape's only
+                    // entry: a ready segment the filter hid while paused kept
+                    // its Defense-queue item parked forever — `building_busy`
+                    // (the queue scan in the build block below) read true,
+                    // the whole gun/ladder/wall block stood down, and the
+                    // segment sat there past every pause lifting. The pause
+                    // still holds the placement — the wall arm below answers
+                    // a paused type with the cancel — so the wedge drains
+                    // instead of re-issuing refused placements.
+                    || opening
+                        .wall
+                        .is_some_and(|wall| sim.interner().get(wall) == Some(item.type_id))
+                    // An outpost-intent item (P3) takes the same cancel
+                    // escape: its ring never falls back home, so a paused
+                    // one is a certain cancel, never a wedge. A fort intent
+                    // keeps the home fallback below, so it stays out of the
+                    // escape like any home item.
+                    || self
+                        .placement_intent
+                        .is_some_and(|(intent, route)| {
+                            intent == item.type_id && route == PlacementRoute::Expansion
+                        })
+            })
+            .last()
+            && let Some(ty) = rules.object(sim.interner().resolve(ready.type_id))
+            // Routing, in order: the first expansion's refinery may still
+            // route around its latched far ore field — but only once a yard
+            // stands near that field, because the engine admits a placement
+            // only inside a friendly structure's build area and a
+            // yard-less far site wedged the ready item on OutOfBuildArea
+            // rejections. Every other expansion-intent item (the growth
+            // plan's mark, `placement_intent`) places in the expansion
+            // yard's tight, build-area-validated rings; everything else —
+            // and any expansion item whose ring scan fails — falls back to
+            // the home rings, so a ready building can never wedge the one
+            // placement slot (the old fallback's discipline, kept).
+            && let Some((rx, ry)) = {
+                let type_name = sim.interner().resolve(ready.type_id);
+                // The wall ring's placement (Layer 2.8): a ready segment
+                // goes to the ring cell [`Self::wall_next_cell`] picks —
+                // the first untried, wall-free cell on the current target's
+                // perimeter — and the cell is marked tried the moment the
+                // order issues, so a placement the engine refuses moves to
+                // the next cell next tick instead of knocking on the same
+                // one. The strike counter below still counts the refused
+                // attempts and pauses the type, so a fully blocked ring
+                // cannot soak the one-command budget. `None` after the
+                // escape pass means every ring is genuinely done (the
+                // auto-fill completed the last one under us): cancel the
+                // 100-credit segment rather than let the ready item hold
+                // the Defense factory forever.
+                if opening
+                    .wall
+                    .is_some_and(|wall| sim.interner().get(wall) == Some(ready.type_id))
+                {
+                    // A placement-paused wall is cancel-only (the ready
+                    // stock filter above let it through for exactly this):
+                    // the segment's credits are already sunk, and holding
+                    // the Defense queue wedges `building_busy` — the gun,
+                    // ladder and wall limbs all stand down behind it.
+                    if self.place_pause_until.contains_key(&ready.type_id) {
+                        // P3 takeover: no cancel — a paused ready segment
+                        // sits the pass out (the player can place or cancel
+                        // it themselves), and the pause still holds the
+                        // placement.
+                        if self.production_takeover {
+                            return Vec::new();
+                        }
+                        return vec![CommandEnvelope::new(
+                            self.house,
+                            at,
+                            Command::CancelProductionByType {
+                                type_id: ready.type_id,
+                                all: false,
+                            },
+                        )];
+                    }
+                    match self.wall_next_cell(
+                        sim,
+                        rules,
+                        opening,
+                        runtime.resources.rules.overlay_registry(),
+                        true,
+                    ) {
+                        Some(cell) => {
+                            self.wall_cells.insert(cell);
+                            Some(cell)
+                        }
+                        None => {
+                            // The escape pass fired: every target's ring was
+                            // tried and refused, and the pass reset the
+                            // tried-cell book and re-opened the yard on the
+                            // way out. Arm the cooldown before the cancel —
+                            // without it the wall limb re-queued against the
+                            // same refusing ring next tick and each cycle
+                            // bought another 100-credit refusal. One paced
+                            // retry per [`WALL_TARGET_COOLDOWN_TICKS`]; the
+                            // queue gate holds the limb out for the span.
+                            self.wall_target_cooldown_until =
+                                tick + WALL_TARGET_COOLDOWN_TICKS;
+                            // P3 takeover: the cooldown still arms (the wall
+                            // limb stops re-queueing against the spent ring),
+                            // but the parked segment is never cancelled.
+                            if self.production_takeover {
+                                return Vec::new();
+                            }
+                            return vec![CommandEnvelope::new(
+                                self.house,
+                                at,
+                                Command::CancelProductionByType {
+                                    type_id: ready.type_id,
+                                    all: false,
+                                },
+                            )];
+                        }
+                    }
+                } else {
+                // The outpost's cancel escape (P3): an outpost-intent item
+                // whose widened ring refused every site three times is
+                // paused, and a paused one is cancel-only — the credits
+                // come back and the queue walks on, instead of the item
+                // falling back to the home rings and standing an outpost
+                // factory at home.
+                if self.place_pause_until.contains_key(&ready.type_id)
+                    && self
+                        .placement_intent
+                        .is_some_and(|(intent, route)| {
+                            intent == ready.type_id && route == PlacementRoute::Expansion
+                        })
+                {
+                    // P3 takeover: no cancel — the intent ring is the brain's
+                    // own, but the queue does not attribute its items, so the
+                    // takeover sits the pass out; the pause holds and the
+                    // routing re-scans next pass.
+                    if self.production_takeover {
+                        return Vec::new();
+                    }
+                    self.placement_intent = None;
+                    return vec![CommandEnvelope::new(
+                        self.house,
+                        at,
+                        Command::CancelProductionByType {
+                            type_id: ready.type_id,
+                            all: false,
+                        },
+                    )];
+                }
+                let far_site = if type_name == opening.refinery
+                    && self.expansion_site.is_some()
+                    && !self.remote_refinery_stood
+                    && self.yard_near_site(
+                        sim,
+                        opening,
+                        self.expansion_site,
+                        EXPANSION_YARD_PROXIMITY,
+                    )
+                {
+                    self.expansion_site
+                        .and_then(|(sx, sy)| {
+                            home_center.map(|home| {
+                                find_site_beyond(
+                                    sim,
+                                    rules,
+                                    runtime.resources.rules.overlay_registry(),
+                                    ty,
+                                    (sx as i16, sy as i16),
+                                    self.house,
+                                    home,
+                                    EXPANSION_MIN_DISTANCE,
+                                    // The sidebar placement's own admission:
+                                    // the engine refuses a far pick past the
+                                    // outpost yard's ring at apply time, and
+                                    // the pick re-refused until the strike
+                                    // pause lifted — the loop the owner
+                                    // filter closes.
+                                    Some(owner.as_str()),
+                                )
+                            })
+                        })
+                        .flatten()
+                } else {
+                    None
+                };
+                far_site
+                    .or_else(|| {
+                        // The naval yard's latched shoreline cell (Layer
+                        // 2.7): the survey already paid for the ring scan,
+                        // so the ready shipyard lands exactly there.
+                        // Terrain does not move, and anything that drifted
+                        // onto the cell is scattered by the placement's
+                        // own flush.
+                        if sim.interner().get(opening.naval_yard) == Some(ready.type_id) {
+                            self.naval_site
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                    // The expansion routing: the first expansion's refinery
+                    // (before its remote latch arms, with the second yard
+                    // already standing) and anything the growth plan marked
+                    // for the outpost. The remote foundation must itself
+                    // keep the expansion distance from home — the ring scan
+                    // starts at the field and can pull a foundation toward
+                    // home, and a refinery inside the distance never arms
+                    // the second-base chain behind it. The anchor is the
+                    // outpost's (P1): the expansion yard, else the remote
+                    // refinery's cell.
+                    let expansion_route = outpost_anchor.filter(|_| {
+                        (type_name == opening.refinery
+                            && self.expansion_site.is_some()
+                            && !self.remote_refinery_stood)
+                            || self
+                                .placement_intent
+                                .is_some_and(|(intent_type, route)| {
+                                    intent_type == ready.type_id
+                                        && route == PlacementRoute::Expansion
+                                })
+                    });
+                    match expansion_route {
+                        Some(center) => {
+                            // No home fallback (P3): an outpost production
+                            // building that cannot land in its own ring
+                            // widens the ring once, and a still-refusing
+                            // neighborhood counts a strike toward the pause
+                            // and the cancel escape above — the old fallback
+                            // stood the outpost's factory at home and the
+                            // outpost never produced.
+                            let site = find_site_around_capped(
+                                sim,
+                                rules,
+                                runtime.resources.rules.overlay_registry(),
+                                ty,
+                                center,
+                                self.house,
+                                Some(owner.as_str()),
+                                EXPANSION_SITE_RADIUS,
+                            )
+                            .or_else(|| {
+                                find_site_around_capped(
+                                    sim,
+                                    rules,
+                                    runtime.resources.rules.overlay_registry(),
+                                    ty,
+                                    center,
+                                    self.house,
+                                    Some(owner.as_str()),
+                                    EXPANSION_SITE_RADIUS * 2,
+                                )
+                            });
+                            if site.is_none() {
+                                let stuck = self.place_stuck.entry(ready.type_id).or_insert(0);
+                                *stuck += 1;
+                                if *stuck >= PLACE_STRIKES {
+                                    self.place_stuck.remove(&ready.type_id);
+                                    self.place_pause_until
+                                        .insert(ready.type_id, tick + PLACE_PAUSE_TICKS);
+                                }
+                            }
+                            site
+                        }
+                        None => {
+                            // The fort route (D2-B): a defense gun the fort
+                            // program queued scans the weighted rings around
+                            // its own anchor — the bearing it stands on is
+                            // the aim and the approach line the tower
+                            // covers, exactly the home gun route's shape
+                            // centered on the fort instead of the yard.
+                            let intent_route = self
+                                .placement_intent
+                                .and_then(|(intent_type, route)| {
+                                    (intent_type == ready.type_id).then_some(route)
+                                });
+                            match intent_route {
+                                Some(PlacementRoute::Fort { anchor, spawn }) => {
+                                    let axis = Some((anchor, spawn));
+                                    // The corridor anchors sit past the
+                                    // yards' ring: the scan keeps its
+                                    // candidates inside the build area the
+                                    // laddered stones carry, so the ready
+                                    // gun never storms the place-strike
+                                    // counter against ground the area
+                                    // cannot touch.
+                                    find_defense_site_around_in_area(
+                                        sim,
+                                        rules,
+                                        runtime.resources.rules.overlay_registry(),
+                                        ty,
+                                        anchor,
+                                        self.house,
+                                        Some(spawn),
+                                        axis,
+                                        Some(owner.as_str()),
+                                    )
+                                    // A packed field keeps the uniform
+                                    // walk's degraded pass — a gun at home
+                                    // beats a canceled gun. The owner filter
+                                    // keeps the degraded pass inside the
+                                    // BaseNormal ring: an ungated fallback
+                                    // answered candidates the engine refuses
+                                    // for real (President22's 433-place
+                                    // reject storm on a ring-saturated
+                                    // start area).
+                                    .or_else(|| {
+                                        home_center.and_then(|home| {
+                                            find_site_around_capped(
+                                                sim,
+                                                rules,
+                                                runtime.resources.rules.overlay_registry(),
+                                                ty,
+                                                home,
+                                                self.house,
+                                                Some(owner.as_str()),
+                                                SITE_SEARCH_RADIUS,
+                                            )
+                                        })
+                                    })
+                                }
+                                route => home_center.and_then(|home| {
+                                    // The gun route (B2): a defense gun the
+                                    // gun limb queued (the placement intent's
+                                    // home mark) scans the enemy-facing
+                                    // weighted rings — the traffic axis's aim
+                                    // is the threat bearing, and the axis
+                                    // itself the approach line the tower
+                                    // covers. Every other home item keeps the
+                                    // uniform ring.
+                                    let gun_intent =
+                                        matches!(route, Some(PlacementRoute::Home));
+                                    if gun_intent {
+                                        find_defense_site_around(
+                                            sim,
+                                            rules,
+                                            runtime.resources.rules.overlay_registry(),
+                                            ty,
+                                            home,
+                                            self.house,
+                                            self.traffic_axis.map(|(_, aim)| aim),
+                                            self.traffic_axis,
+                                        )
+                                        // A packed field keeps the uniform
+                                        // walk's degraded pass — a gun at
+                                        // home beats a canceled gun. The
+                                        // owner filter keeps the degraded
+                                        // pass inside the BaseNormal ring
+                                        // (same reason as the fort
+                                        // fallback above).
+                                        .or_else(|| {
+                                            find_site_around_capped(
+                                                sim,
+                                                rules,
+                                                runtime.resources.rules.overlay_registry(),
+                                                ty,
+                                                home,
+                                                self.house,
+                                                Some(owner.as_str()),
+                                                SITE_SEARCH_RADIUS,
+                                            )
+                                        })
+                                    } else {
+                                        find_site_around_capped(
+                                            sim,
+                                            rules,
+                                            runtime.resources.rules.overlay_registry(),
+                                            ty,
+                                            home,
+                                            self.house,
+                                            Some(owner.as_str()),
+                                            SITE_SEARCH_RADIUS,
+                                        )
+                                    }
+                                }),
+                            }
+                        }
+                    }
+                })
+                }
+            }
+        {
+            let stuck = self.place_stuck.entry(ready.type_id).or_insert(0);
+            *stuck += 1;
+            if *stuck >= PLACE_STRIKES {
+                self.place_stuck.remove(&ready.type_id);
+                self.place_pause_until
+                    .insert(ready.type_id, tick + PLACE_PAUSE_TICKS);
+            }
+            return vec![CommandEnvelope::new(
+                self.house,
+                at,
+                Command::PlaceReadyBuilding {
+                    type_id: ready.type_id,
+                    rx,
+                    ry,
+                },
+            )];
         }
         Vec::new()
     }
@@ -21248,6 +21485,17 @@ pub struct Lieutenant {
     /// dropped it; the engine's repair byte owns the latch once it reads
     /// on. Pinned state, never read from the runtime.
     repairs: std::collections::HashMap<u64, u32>,
+    /// P3 full production takeover: whether the toggle armed the brain for
+    /// this tick's pass. App-local HUD state set from the takeover toggle
+    /// before every [`Self::orders`]; off, the brain is not consulted.
+    production_armed: bool,
+    /// P3: the human house's production brain — a
+    /// [`SuperAi::production_brain`], the same production limbs the
+    /// command-driven houses run, bound to this house. It owns its own
+    /// pinned state (the pinned opening, the filed-production windows, the
+    /// wall book) and persists across arm/disarm, so a re-armed takeover
+    /// resumes coherently.
+    production_brain: SuperAi,
 }
 
 impl Lieutenant {
@@ -21260,7 +21508,17 @@ impl Lieutenant {
             order_gate: std::collections::HashMap::new(),
             focus: std::collections::HashMap::new(),
             repairs: std::collections::HashMap::new(),
+            production_armed: false,
+            production_brain: SuperAi::production_brain(house),
         }
+    }
+
+    /// P3 full production takeover: arm or disarm the production brain for
+    /// the next [`Self::orders`] pass. The app sets this from the takeover
+    /// toggle each tick before calling; disarming stops new production
+    /// orders, and already-queued work finishes naturally.
+    pub fn set_production_armed(&mut self, armed: bool) {
+        self.production_armed = armed;
     }
 
     /// Set the commander's global posture; takes effect on the next
@@ -21605,10 +21863,23 @@ impl Lieutenant {
                 commands.len()
             );
         }
-        commands
+        let mut envelopes: Vec<CommandEnvelope> = commands
             .into_iter()
             .map(|payload| CommandEnvelope::new(self.house, at, payload))
-            .collect()
+            .collect();
+        // P3 full production takeover: while the commander's toggle is
+        // armed, the brain — the same production limbs the command-driven
+        // houses run ([`SuperAi::production_orders`]) — also drives this
+        // house's construction and unit production; disarmed, it is simply
+        // not consulted and already-queued work finishes through the
+        // engine. The player's own queued work always wins (the ladder's
+        // busy-category read), the brain builds and never cancels or
+        // sells, and the completed units flow into delegation through the
+        // production-admission change (P0), not here.
+        if self.production_armed {
+            envelopes.extend(self.production_brain.production_orders(runtime, tick));
+        }
+        envelopes
     }
 
     /// Point every due-and-idle member of `members` at `target` with an
@@ -22013,6 +22284,7 @@ mod tests {
         capture_priority_rank, enemy_direction_bias, entrance_choke_cell, factory_quota,
         find_defense_site_around, foundation_keeps_gap, ground_per_yard_quota, infer_tier,
         lieutenant_engage_radius, lieutenant_target_rank, nearest_connected_target, rally_anchor,
+        queue_category_busy,
         spy_infiltration_rank, tech_bank_short, wall_ring_cells, within_wave_path,
     };
     use vera20k_core::sim::intern::InternedId;
@@ -22142,6 +22414,35 @@ mod tests {
         for tick in [0u32, 42] {
             assert_eq!(a.orders(&runtime, tick), b.orders(&runtime, tick));
         }
+    }
+
+    #[test]
+    fn takeover_player_priority_reads_busy_categories() {
+        // P3's player-priority read: a category with any active work in the
+        // house's queue view is skipped this pass — the takeover brain
+        // queues only into an idle category, so the player's own queued
+        // work always wins. The building line reads both building slots
+        // (structures and defenses) through the same helper.
+        use vera20k_core::sim::production::{
+            BuildQueueState, ProductionCategory, QueueItemView,
+        };
+        let item = |category| QueueItemView {
+            type_id: InternedId::from_index(1),
+            display_name: String::new(),
+            queue_category: category,
+            state: BuildQueueState::Queued,
+            progress: 0,
+        };
+        let queue = vec![
+            item(ProductionCategory::Vehicle),
+            item(ProductionCategory::Infantry),
+        ];
+        assert!(queue_category_busy(&queue, ProductionCategory::Vehicle));
+        assert!(queue_category_busy(&queue, ProductionCategory::Infantry));
+        assert!(!queue_category_busy(&queue, ProductionCategory::Building));
+        assert!(!queue_category_busy(&queue, ProductionCategory::Defense));
+        assert!(!queue_category_busy(&queue, ProductionCategory::Aircraft));
+        assert!(!queue_category_busy(&[], ProductionCategory::Vehicle));
     }
 
     #[test]

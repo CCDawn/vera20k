@@ -2019,6 +2019,10 @@ fn advance_one_simulation_frame(
         && let Some(lieutenant) = state.match_state.lieutenant.as_mut()
     {
         let tick = u32::try_from(rt.simulation.session().tick()).unwrap_or(u32::MAX);
+        // P3 full production takeover: the toggle rides the app-local input
+        // state; the lieutenant's brain runs the house's production only
+        // while it is armed.
+        lieutenant.set_production_armed(state.match_state.input.takeover_mode);
         super_orders.extend(lieutenant.orders(rt, tick));
     }
     if !threaded {
