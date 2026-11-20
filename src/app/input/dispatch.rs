@@ -53,6 +53,10 @@ mod player_scatter_tests;
 #[path = "mcv_group_tests.rs"]
 mod mcv_group_tests;
 
+#[cfg(all(test, tests_app_input_d_z))]
+#[path = "takeover_delegation_tests.rs"]
+mod takeover_delegation_tests;
+
 /// Handle mouse button press/release for selection and move commands.
 ///
 /// The in-game gadget walk runs FIRST (study G22/A8): chrome buttons + cameos
