@@ -2464,6 +2464,8 @@ pub(crate) fn delegatable_owned_ids(
 /// reconciliation, so box, click and type selects all land here.
 fn auto_delegate_selected(state: &mut AppState, selected: &[u64]) {
     let Some(owner_name) = preferred_local_owner(state) else {
+        // Diagnostic, remove once the takeover silence is named.
+        log::info!("[COMMANDER] auto-delegate skip: no local owner");
         return;
     };
     let takeover_mode = state.match_state.input.takeover_mode;
@@ -2478,19 +2480,30 @@ fn auto_delegate_selected(state: &mut AppState, selected: &[u64]) {
         )
     });
     let Some(payload) = payload else {
+        // Diagnostic, remove once the takeover silence is named.
+        log::info!(
+            "[COMMANDER] auto-delegate skip: no payload owner={owner_name} selected={}",
+            selected.len()
+        );
         return;
     };
     if !super::commands::selection_input_has_capacity(state, 1) {
+        // Diagnostic, remove once the takeover silence is named.
+        log::info!("[COMMANDER] auto-delegate skip: no command slots");
         return;
     }
     let Some(runtime) = state.match_state.sim_runtime.write_sim(SimWrite::Command) else {
+        // Diagnostic, remove once the takeover silence is named.
+        log::info!("[COMMANDER] auto-delegate skip: write_sim unavailable");
         return;
     };
-    let _ = crate::app::input::commands::schedule_command_in_sim(
+    let scheduled = crate::app::input::commands::schedule_command_in_sim(
         &mut runtime.simulation,
         &owner_name,
         payload,
     );
+    // Diagnostic, remove once the takeover silence is named.
+    log::info!("[COMMANDER] auto-delegate enqueued owner={owner_name} seq={scheduled:?}");
 }
 
 /// The one `DelegateAssets` payload the takeover auto-delegation enqueues
@@ -2508,6 +2521,13 @@ pub(crate) fn takeover_delegate_payload(
         return None;
     }
     let ids = delegatable_owned_ids(sim, rules, owner, selected);
+    if ids.is_empty() {
+        // Diagnostic, remove once the takeover silence is named.
+        log::info!(
+            "[COMMANDER] auto-delegate: 0 of {} selected qualify as delegatable",
+            selected.len()
+        );
+    }
     (!ids.is_empty()).then(|| Command::DelegateAssets {
         entity_ids: ids,
         intent: crate::sim::delegation::DelegationIntent::AutoReact,

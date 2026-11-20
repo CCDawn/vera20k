@@ -3233,6 +3233,8 @@ impl Simulation {
         rules: &RuleSet,
     ) -> bool {
         let Some(owner) = self.interner.get(command_owner) else {
+            // Diagnostic, remove once the takeover silence is named.
+            log::info!("[COMMANDER] apply reject: unknown owner {command_owner}");
             return false;
         };
         if entity_ids.is_empty() {
@@ -3242,6 +3244,11 @@ impl Simulation {
             .iter()
             .all(|id| self.entity_owned_by_id(command_owner, *id))
         {
+            // Diagnostic, remove once the takeover silence is named.
+            log::info!(
+                "[COMMANDER] apply reject: not all {} ids owned by {command_owner}",
+                entity_ids.len()
+            );
             return false;
         }
         let members: Vec<u64> = entity_ids
@@ -3250,8 +3257,15 @@ impl Simulation {
             .filter(|id| self.delegation_member_admissible(*id, rules))
             .collect();
         if members.is_empty() {
+            // Diagnostic, remove once the takeover silence is named.
+            log::info!("[COMMANDER] apply reject: 0 admissible members");
             return false;
         }
+        // Diagnostic, remove once the takeover silence is named.
+        log::info!(
+            "[COMMANDER] apply committed owner={command_owner} members={}",
+            members.len()
+        );
         self.delegation.delegate(owner, &members, intent);
         true
     }
