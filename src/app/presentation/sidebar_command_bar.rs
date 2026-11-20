@@ -74,16 +74,21 @@ pub(super) fn append(state: &AppState, atlas: &SidebarChromeAtlas, out: &mut Vec
         state.match_state.input.camera_x,
         state.match_state.input.camera_y,
     ];
-    append_prepared(
+    append_prepared_with_theme(
         out,
         &atlas.command_bar,
         layout,
         &slots,
         &state.match_state.match_presentation.sidebar_gadget_state,
         camera,
+        atlas.source_identity().atlas_theme,
     );
 }
 
+/// [`append_prepared`] under the Allied art, kept for callers that draw the
+/// retail capture's commands alone: retail slots draw no commander faces, so
+/// their face sample never applies there. A live bar goes through
+/// [`append_prepared_with_theme`].
 pub(crate) fn append_prepared(
     out: &mut Vec<SpriteInstance>,
     art: &crate::render::sidebar_chrome::CommandBarArt<SidebarChromeEntry>,
@@ -91,6 +96,26 @@ pub(crate) fn append_prepared(
     slots: &[Option<usize>],
     gadgets: &crate::ui::sidebar::gadget_flash::SidebarGadgetState,
     camera: [f32; 2],
+) {
+    append_prepared_with_theme(
+        out,
+        art,
+        layout,
+        slots,
+        gadgets,
+        camera,
+        crate::ui::sidebar::SidebarTheme::Allied,
+    );
+}
+
+pub(crate) fn append_prepared_with_theme(
+    out: &mut Vec<SpriteInstance>,
+    art: &crate::render::sidebar_chrome::CommandBarArt<SidebarChromeEntry>,
+    layout: CommandBarLayout,
+    slots: &[Option<usize>],
+    gadgets: &crate::ui::sidebar::gadget_flash::SidebarGadgetState,
+    camera: [f32; 2],
+    theme: crate::ui::sidebar::SidebarTheme,
 ) {
     // 6D0A20: native sidebar converter, frame0, clipped to the tactical-bottom
     // surface. The spacer reaches the left cap as `spacer_pieces` lays it
@@ -140,6 +165,7 @@ pub(crate) fn append_prepared(
                 art.background,
                 gadgets,
                 command,
+                face_tile_sample(theme),
                 rect,
                 layout.bounds,
                 camera,
@@ -282,17 +308,37 @@ fn retail_tint(color: [u8; 3]) -> [f32; 3] {
     [red, green, blue].map(|channel| f32::from(channel) / 255.0)
 }
 
+/// The tile pixel whose texel is the variant's bright bevel, one per
+/// [`crate::ui::sidebar::SidebarTheme`]. The Allied BTTNBKGD (sidec01.mix)
+/// carries a pure-white bevel across its row 2, but the Soviet/Yuri tile
+/// (sidec02.mix; the Yuri-route sidec02md.mix holds neither SIDEBAR.PAL nor
+/// BTTNBKGD) keeps that row near-black — its bright bevel (light steel blue,
+/// palette index 28) runs across row 4 instead. No tile pixel is bright in
+/// both variants, so the faces sample per theme; either texel is opaque
+/// across its full row.
+fn face_tile_sample(theme: crate::ui::sidebar::SidebarTheme) -> [f32; 2] {
+    match theme {
+        crate::ui::sidebar::SidebarTheme::Allied => [8.0, 2.0],
+        crate::ui::sidebar::SidebarTheme::Soviet | crate::ui::sidebar::SidebarTheme::Yuri => {
+            [8.0, 4.0]
+        }
+    }
+}
+
 /// VERA commander mode's two button faces (no native owner): icon geometry
 /// drawn over the neutral tile the slot already draws, borrowing no retail
 /// shape. The takeover toggle shows the bracketed pawn in the delegation
 /// mark's cyan once it is on, with the AI chevron beside it; the stance
 /// indicator draws a shield while defending and crossed swords while
-/// attacking. The lines sample the tile's own white bevel pixel, so a tint
-/// is the exact line color, and they draw just in front of the tile.
+/// attacking. The lines sample the tile's own bright bevel pixel (see
+/// [`face_tile_sample`]), so a tint is the exact line color — white over it
+/// reproduces each variant's own bright icon accent — and they draw just in
+/// front of the tile.
 fn commander_face_lines(
     background: Option<SidebarChromeEntry>,
     gadgets: &crate::ui::sidebar::gadget_flash::SidebarGadgetState,
     command: usize,
+    sample_pixel: [f32; 2],
     rect: Rect,
     clip: Rect,
     camera: [f32; 2],
@@ -323,9 +369,8 @@ fn commander_face_lines(
         }
         _ => return None,
     }
-    // BTTNBKGD's top bevel row is pure white across the whole plate (the
-    // retail bar capture's slot rows at canvas row 2), so one pixel of it
-    // tinted is any line color the retail palette presentation can show.
+    // One texel of the tile's own bright bevel, tinted to any line color the
+    // retail palette presentation can show.
     let sample = |x: f32, y: f32| {
         [
             background.uv_origin[0] + x / background.pixel_size[0] * background.uv_size[0],
@@ -348,7 +393,7 @@ fn commander_face_lines(
         out.push(SpriteInstance {
             position: [camera[0] + left, camera[1] + top],
             size: [right - left, bottom - top],
-            uv_origin: sample(8.0, 2.0),
+            uv_origin: sample(sample_pixel[0], sample_pixel[1]),
             uv_size: texel,
             // The tile draws at 0.00048; a step in front keeps the icon over
             // the plate like the cameo strips draw over their sprites.
@@ -515,12 +560,16 @@ mod tests {
     /// borrowing no retail shape — through both states: the takeover pawn
     /// turns the delegation cyan and gains the AI chevron once the mode is
     /// on, and the stance face switches the defend shield to the attack
-    /// swords. A retail command keeps its shape slot untouched.
+    /// swords. Every line samples one texel of the tile's bright bevel, whose
+    /// row differs per art variant (Allied row 2 is white; the Soviet/Yuri
+    /// tile keeps its bright bevel on row 4 and a near-black row 2). A retail
+    /// command keeps its shape slot untouched.
     #[test]
     fn commander_buttons_draw_their_own_faces_in_both_states() {
         use crate::ui::sidebar::command_bar::{
             COMMANDER_STANCE_COMMAND, COMMANDER_TAKEOVER_COMMAND,
         };
+        use crate::ui::sidebar::SidebarTheme;
         let mut art = bar_art();
         art.buttons[9] = [
             Some(SidebarChromeEntry {
@@ -541,9 +590,9 @@ mod tests {
             Some(COMMANDER_STANCE_COMMAND),
             Some(9),
         ];
-        let draw = |gadgets: &SidebarGadgetState| {
+        let draw = |gadgets: &SidebarGadgetState, theme: SidebarTheme| {
             let mut out = Vec::new();
-            append_prepared(&mut out, &art, layout, &slots, gadgets, [0.0; 2]);
+            append_prepared_with_theme(&mut out, &art, layout, &slots, gadgets, [0.0; 2], theme);
             out
         };
         // The faces draw a step in front of the 0.00048 shapes.
@@ -559,7 +608,7 @@ mod tests {
                 .collect()
         };
         let mut gadgets = SidebarGadgetState::default();
-        let idle = draw(&gadgets);
+        let idle = draw(&gadgets, SidebarTheme::Allied);
         let takeover_idle = icons(&idle, 0);
         assert_eq!(
             takeover_idle.len(),
@@ -569,12 +618,27 @@ mod tests {
         let stance_idle = icons(&idle, 1);
         assert_eq!(stance_idle.len(), STANCE_SHIELD.len());
         assert!(stance_idle.iter().all(|sprite| sprite.tint == [1.0; 3]));
-        // Every line samples one texel of the tile's white bevel.
+        // Every line samples one texel of the tile's bright bevel: the
+        // Allied tile's white row 2, the Soviet/Yuri tile's bright row 4.
         assert!(
             takeover_idle
                 .iter()
                 .chain(&stance_idle)
                 .all(|sprite| sprite.uv_size == [2f32.powi(-10); 2])
+        );
+        assert!(
+            takeover_idle
+                .iter()
+                .chain(&stance_idle)
+                .all(|sprite| sprite.uv_origin[1] == 2f32.powi(-9))
+        );
+        let soviet_idle = icons(&draw(&gadgets, SidebarTheme::Soviet), 0);
+        assert_eq!(soviet_idle.len(), takeover_idle.len());
+        assert!(soviet_idle.iter().all(|sprite| sprite.tint == [1.0; 3]));
+        assert!(
+            soviet_idle
+                .iter()
+                .all(|sprite| sprite.uv_origin[1] == 2f32.powi(-8))
         );
         // The borrowed PlanningMode shape keeps drawing at its own slot: the
         // idle tile and its shape are two full-size sprites there.
@@ -589,7 +653,7 @@ mod tests {
         // Takeover on: the face turns the delegation cyan and gains the
         // chevron.
         gadgets.commander_takeover_on = true;
-        let takeover_on = icons(&draw(&gadgets), 0);
+        let takeover_on = icons(&draw(&gadgets, SidebarTheme::Allied), 0);
         assert_eq!(
             takeover_on.len(),
             takeover_idle.len() + TAKEOVER_CHEVRON.len()
@@ -601,7 +665,7 @@ mod tests {
         // Stance attack: the swords replace the shield, in red.
         gadgets.commander_takeover_on = false;
         gadgets.commander_stance_attack = true;
-        let stance_attack = icons(&draw(&gadgets), 1);
+        let stance_attack = icons(&draw(&gadgets, SidebarTheme::Allied), 1);
         assert_eq!(stance_attack.len(), STANCE_SWORDS.len());
         let red = retail_tint([255, 0, 0]);
         assert!(red != [1.0; 3]);
