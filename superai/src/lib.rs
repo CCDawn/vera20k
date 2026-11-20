@@ -21094,10 +21094,19 @@ const LIEUTENANT_HOLD_RADIUS: i16 = 6;
 /// cell: priority targets on the way there and at it, not the whole map.
 const LIEUTENANT_FOCUS_RADIUS: i16 = 12;
 
-/// The seek ring an Attack-stance `AutoReact` group presses through,
-/// around the group centroid: wide enough to hunt a running fight,
-/// bounded enough that the group never crosses the map alone.
+/// The seek ring an Attack-stance `AutoReact` group presses through first,
+/// around the group centroid: wide enough to hunt a running fight, bounded
+/// so a group already in contact keeps the fight local. An empty ring
+/// falls through to [`LIEUTENANT_MAP_SEEK_RADIUS`].
 const LIEUTENANT_SEEK_RADIUS: i16 = 24;
+
+/// The Attack stance's fallback seek when the local ring is empty: the
+/// whole map. An attack order that idles because nothing hostile stands
+/// within 24 cells is a stance that never attacks on a sparse map, so an
+/// empty ring widens to the armor-ranked best hostile anywhere and the
+/// group marches on it. `i16::MAX` squared still fits the `i32` distance
+/// compare in `best_hostile_near`.
+const LIEUTENANT_MAP_SEEK_RADIUS: i16 = i16::MAX;
 
 /// The engagement-ring notch the Attack stance adds to the location
 /// intents (`AutoReact`'s behavior is wholly stance-driven, not notched):
@@ -21258,6 +21267,9 @@ impl Lieutenant {
         // end: every envelope is the human house's, at the same stamp.
         let mut commands: Vec<Command> = Vec::new();
         let mut live_groups: Vec<u32> = Vec::new();
+        // Diagnostic, remove once the takeover silence is named.
+        let mut live_units = 0usize;
+        let mut live_structures = 0usize;
 
         for (group, members, intent) in sim.delegation().groups_of(self.house) {
             live_groups.push(group);
@@ -21292,6 +21304,9 @@ impl Lieutenant {
             // The group's anchor: the members' centroid. A group with no
             // live members keeps its structures' limbs but runs no unit
             // flow (the intent match below iterates an empty set).
+            // Diagnostic, remove once the takeover silence is named.
+            live_units += units.len();
+            live_structures += structures.len();
             let centroid = (!units.is_empty()).then(|| {
                 let count = units.len() as i64;
                 ((cell_sum.0 / count) as i16, (cell_sum.1 / count) as i16)
@@ -21420,10 +21435,22 @@ impl Lieutenant {
                             // collects the armor-ranked best hostile of
                             // the wide seek ring and every due member
                             // sustain-engages it — mutual focus fire, no
-                            // re-read churn while the target stands.
-                            if let Some((target, _)) =
-                                self.latch_focus(sim, group, anchor, LIEUTENANT_SEEK_RADIUS)
-                            {
+                            // re-read churn while the target stands. An
+                            // empty ring widens to the whole map: the
+                            // stance is an order to advance, so the group
+                            // marches on the best hostile anywhere rather
+                            // than idling on a sparse map.
+                            let sought = self
+                                .latch_focus(sim, group, anchor, LIEUTENANT_SEEK_RADIUS)
+                                .or_else(|| {
+                                    self.latch_focus(
+                                        sim,
+                                        group,
+                                        anchor,
+                                        LIEUTENANT_MAP_SEEK_RADIUS,
+                                    )
+                                });
+                            if let Some((target, _)) = sought {
                                 self.order_members_onto(&mut commands, sim, &units, target, tick);
                             }
                         }
@@ -21509,6 +21536,20 @@ impl Lieutenant {
         }
         // A revoked group leaves no pinned books behind.
         self.focus.retain(|group, _| live_groups.contains(group));
+        // Diagnostic, remove once the takeover silence is named: while any
+        // group lives, a heartbeat every 300 ticks plus every issuing pass
+        // names the whole lieutenant half — groups seen, live roster, stance,
+        // orders out.
+        if !live_groups.is_empty() && (tick % 300 == 0 || !commands.is_empty()) {
+            log::info!(
+                "[COMMANDER] lieutenant tick={tick} stance={:?} groups={} units={} structures={} commands={}",
+                self.stance,
+                live_groups.len(),
+                live_units,
+                live_structures,
+                commands.len()
+            );
+        }
         commands
             .into_iter()
             .map(|payload| CommandEnvelope::new(self.house, at, payload))
