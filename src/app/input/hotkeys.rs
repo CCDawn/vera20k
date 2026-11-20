@@ -25,10 +25,11 @@ const VK_DELETE: u16 = 0x2e;
 /// Edit Layout Ctrl+Alt+E, Super Weapon Building Timers Ctrl+Alt+T, Formation
 /// Line F, Formation Lock O, Ferry J,
 /// Rotate Primary I, Takeover (DelegateToAi) Ctrl+G, the intent-targeting
-/// click (DelegateIntent) Alt+G and the lieutenant stance cycle Ctrl+H.
+/// click (DelegateIntent) Alt+G, the lieutenant stance cycle Ctrl+H and the
+/// revoke-all (RevokeAllDelegations) Ctrl+Shift+G.
 /// Retail `KEYBOARDMD.INI` binds none of these keys but F, which is its
 /// Follow; [`HotkeyBindings::move_follow_off_formation_key`] moves that.
-const VERA_DEFAULT_KEYS: [(HotkeyCommand, u16); 15] = [
+const VERA_DEFAULT_KEYS: [(HotkeyCommand, u16); 16] = [
     (HotkeyCommand::PerformanceStats, CTRL_BIT | ALT_BIT | 0x46),
     (HotkeyCommand::ThreadStats, CTRL_BIT | ALT_BIT | 0x47),
     (HotkeyCommand::LockCursor, CTRL_BIT | ALT_BIT | 0x4c),
@@ -44,6 +45,7 @@ const VERA_DEFAULT_KEYS: [(HotkeyCommand, u16); 15] = [
     (HotkeyCommand::DelegateToAi, CTRL_BIT | 0x47),
     (HotkeyCommand::DelegateIntent, ALT_BIT | 0x47),
     (HotkeyCommand::CycleLieutenantStance, CTRL_BIT | 0x48),
+    (HotkeyCommand::RevokeAllDelegations, SHIFT_BIT | CTRL_BIT | 0x47),
 ];
 /// F: Formation Line's default key and retail Follow's.
 const FORMATION_LINE_KEY: u16 = 0x46;
@@ -163,6 +165,11 @@ pub(crate) enum HotkeyCommand {
     /// defend and attack. In the `vera20k` keyboard category with the Ctrl+H
     /// default; the bottom command bar's stance button drives the same cycle.
     CycleLieutenantStance,
+    /// VERA commander mode: take every delegated asset of the local house
+    /// back in one `RevokeAssets`, whatever the takeover toggle reads
+    /// (`input::dispatch`). In the `vera20k` keyboard category with the
+    /// Ctrl+Shift+G default.
+    RevokeAllDelegations,
     /// VeraX: load the selection into nearby transports. Registered in the
     /// `vera20k` keyboard category with the Ctrl+D default.
     AutoLoad,
@@ -1332,6 +1339,81 @@ mod tests {
         assert_eq!(
             HotkeyBindings::reload_from_ini_bytes(None).first_key(HotkeyCommand::AutoLoad),
             Some(CTRL_BIT | 0x44)
+        );
+    }
+
+    #[test]
+    fn revoke_all_delegations_registers_its_category_and_ctrl_shift_g_default() {
+        let catalog = catalog::registered_commands();
+        let row = catalog
+            .iter()
+            .find(|row| row.ini_name == "RevokeAllDelegations")
+            .expect("RevokeAllDelegations is registered");
+        assert_eq!(row.command, HotkeyCommand::RevokeAllDelegations);
+        assert_eq!(row.category_key, catalog::VERA_CATEGORY_KEY);
+        assert_eq!(row.name_key, "VERA:RevokeAllDelegations");
+        assert_eq!(
+            command_from_name("RevokeAllDelegations"),
+            Some(HotkeyCommand::RevokeAllDelegations)
+        );
+
+        let bindings = HotkeyBindings::from_ini_bytes(None);
+        assert_eq!(
+            bindings.first_key(HotkeyCommand::RevokeAllDelegations),
+            Some(SHIFT_BIT | CTRL_BIT | 0x47)
+        );
+        assert_eq!(
+            bindings.resolve(
+                &character("g"),
+                KeyLocation::Standard,
+                modifiers(true, true, false)
+            ),
+            Some(HotkeyCommand::RevokeAllDelegations)
+        );
+        // Bare G keeps whatever the retail table gives it.
+        assert_eq!(
+            bindings.resolve(
+                &character("g"),
+                KeyLocation::Standard,
+                modifiers(false, false, false)
+            ),
+            None
+        );
+        // Ctrl+G is still the takeover toggle beside the new chord.
+        assert_eq!(
+            bindings.resolve(
+                &character("g"),
+                KeyLocation::Standard,
+                modifiers(false, true, false)
+            ),
+            Some(HotkeyCommand::DelegateToAi)
+        );
+
+        // A saved remap survives, and a saved owner of Ctrl+Shift+G wins over
+        // the default.
+        let remapped = HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nRevokeAllDelegations=88\n"));
+        assert_eq!(remapped.first_key(HotkeyCommand::RevokeAllDelegations), Some(88));
+        let occupied = HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nStopObject=839\n"));
+        assert_eq!(
+            occupied.command_at(SHIFT_BIT | CTRL_BIT | 0x47),
+            Some(HotkeyCommand::StopObject)
+        );
+        assert_eq!(occupied.first_key(HotkeyCommand::RevokeAllDelegations), None);
+
+        // A deliberate unbind writes RevokeAllDelegations=0 and keeps the
+        // default away through the next reload; Cancel/Reset restores it when
+        // no explicit zero is on disk.
+        let mut cleared = HotkeyBindings::from_ini_bytes(None);
+        cleared.assign(HotkeyCommand::RevokeAllDelegations, 0).unwrap();
+        assert_eq!(cleared.first_key(HotkeyCommand::RevokeAllDelegations), None);
+        let saved = cleared.to_ini_string();
+        assert!(saved.ends_with("RevokeAllDelegations=0\n"), "{saved}");
+        let reloaded = HotkeyBindings::reload_from_ini_bytes(Some(saved.as_bytes()));
+        assert_eq!(reloaded.first_key(HotkeyCommand::RevokeAllDelegations), None);
+        assert_eq!(
+            HotkeyBindings::reload_from_ini_bytes(None)
+                .first_key(HotkeyCommand::RevokeAllDelegations),
+            Some(SHIFT_BIT | CTRL_BIT | 0x47)
         );
     }
 

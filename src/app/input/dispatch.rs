@@ -2349,6 +2349,9 @@ fn dispatch_retail_hotkey(state: &mut AppState, command: HotkeyCommand) {
         // defend and attack. The bottom command bar's stance button calls the
         // same owner.
         HotkeyCommand::CycleLieutenantStance => cycle_lieutenant_stance(state),
+        // VERA commander mode: take every delegated asset of the local house
+        // back in one command, whatever the takeover toggle reads.
+        HotkeyCommand::RevokeAllDelegations => revoke_all_delegations(state),
     }
 }
 
@@ -2551,6 +2554,213 @@ pub(crate) fn takeover_delegate_payload(
         entity_ids: ids,
         intent: crate::sim::delegation::DelegationIntent::AutoReact,
     })
+}
+
+/// VERA commander mode P0: auto-admission of factory-completed units. The
+/// local house's factories hand every combat unit they complete to the
+/// lieutenant while the takeover toggle is on; with it off the completions
+/// only drain the admission frontier, so nothing produced while the toggle
+/// was off ever delegates retroactively.
+///
+/// The production-completion edge: no `LifecycleOutput` variant names a
+/// mobile completion (`ProductionBuildingReady` fires for a placed
+/// structure only; a finished mobile leaves through the raw
+/// `EventCtor_Place4C6AE0` record instead), so the driver reads the
+/// production owner itself — the held product of each mobile-category
+/// factory (`FactoryView::object`, the Techno `StartProduction`
+/// 0x004C9C70 constructed, whose identity runs from production start
+/// through delivery). An id leaving the frontier set is a completed
+/// product: delivered on the map, or dropped dead by an abandon/expiry.
+/// One decision per completed batch, never a per-frame re-scan.
+fn auto_admit_completed_production(state: &mut AppState) {
+    if !state.match_state.commander_mode_enabled {
+        return;
+    }
+    let Some(owner_name) = preferred_local_owner(state) else {
+        return;
+    };
+    let Some(runtime) = state.match_state.sim_runtime.runtime() else {
+        return;
+    };
+    let Some(owner) = runtime.simulation.interner().get(&owner_name) else {
+        return;
+    };
+    let held = factory_held_product_ids(&runtime.simulation, owner);
+    let completed: Vec<u64> = {
+        let frontier = &mut state.match_state.input.production_admission_held;
+        let completed: Vec<u64> = frontier.difference(&held).copied().collect();
+        *frontier = held;
+        completed
+    };
+    if completed.is_empty() {
+        return;
+    }
+    let takeover_mode = state.match_state.input.takeover_mode;
+    let payload = production_admission_payload(
+        &runtime.simulation,
+        &runtime.resources.rules,
+        owner,
+        &completed,
+        takeover_mode,
+    );
+    let Some(payload) = payload else { return };
+    if !super::commands::selection_input_has_capacity(state, 1) {
+        return;
+    }
+    let Some(runtime) = state.match_state.sim_runtime.write_sim(SimWrite::Command) else {
+        return;
+    };
+    let scheduled = crate::app::input::commands::schedule_command_in_sim(
+        &mut runtime.simulation,
+        &owner_name,
+        payload,
+    );
+    // Diagnostic, remove once the takeover silence is named.
+    log::info!(
+        "[COMMANDER] P0 admission enqueued owner={owner_name} ids={} seq={scheduled:?}",
+        completed.len()
+    );
+}
+
+/// The stable ids `owner`'s factories hold as their active build: the four
+/// mobile categories' held products (`FactoryView::object`). The Building
+/// and Defense slots carry structures, which place through the placement
+/// commands and never rally, so they stay out of the frontier.
+fn factory_held_product_ids(
+    sim: &crate::sim::world::Simulation,
+    owner: InternedId,
+) -> HashSet<u64> {
+    use crate::sim::production::ProductionCategory;
+    [
+        ProductionCategory::Infantry,
+        ProductionCategory::Vehicle,
+        ProductionCategory::Aircraft,
+        ProductionCategory::Ship,
+    ]
+    .into_iter()
+    .filter_map(|category| {
+        sim.production()
+            .factories()
+            .view(owner, category)?
+            .object?
+            .entity_id
+    })
+    .collect()
+}
+
+/// The one `DelegateAssets` payload P0 auto-admission enqueues for a batch
+/// of factory-completed ids — `None` with the toggle off or when no id
+/// qualifies. A qualifying batch merges into the house's newest live group
+/// (the union re-delegate: the registry moves ids shared with the older
+/// groups out of them, so the union lands in one fresh group) and starts
+/// no group of its own; with no live group it is a plain new one. Split
+/// from the scheduler so a test reads the same decision the enqueue makes.
+pub(crate) fn production_admission_payload(
+    sim: &crate::sim::world::Simulation,
+    rules: &crate::rules::ruleset::RuleSet,
+    owner: InternedId,
+    completed: &[u64],
+    takeover_mode: bool,
+) -> Option<Command> {
+    if !takeover_mode {
+        return None;
+    }
+    let ids: Vec<u64> = completed
+        .iter()
+        .copied()
+        .filter(|&id| admitted_production_qualifies(sim, rules, owner, id))
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+    // Registry order is insertion order, so the last live group is the newest.
+    let entity_ids = match sim.delegation().groups_of(owner).last() {
+        Some((_, members, _)) => members.iter().copied().chain(ids).collect(),
+        None => ids,
+    };
+    Some(Command::DelegateAssets {
+        entity_ids,
+        intent: crate::sim::delegation::DelegationIntent::AutoReact,
+    })
+}
+
+/// Whether a factory-completed id may enter the lieutenant's hands: the
+/// local house owns it, it is alive and not already delegated, it is no
+/// structure, and the Super AI's own combat-unit rule reads it as combat —
+/// the type's `Harvester=` flag (`ObjectType+0xE0E`) clear and no
+/// `DeploysInto=` body, the exact predicate `superai` counts allied war
+/// units by, so a War or Chrono Miner and an MCV stay at the economy.
+fn admitted_production_qualifies(
+    sim: &crate::sim::world::Simulation,
+    rules: &crate::rules::ruleset::RuleSet,
+    owner: InternedId,
+    id: u64,
+) -> bool {
+    let Some(entity) = sim.entities().get(id) else {
+        return false;
+    };
+    if entity.owner() != owner
+        || entity.category() == EntityCategory::Structure
+        || !entity.lifecycle.object_alive()
+        || sim.delegation().is_delegated(owner, id)
+    {
+        return false;
+    }
+    let Some(object_type) = sim.entity_object_type(entity, rules) else {
+        return false;
+    };
+    !object_type.harvester && object_type.deploys_into.is_none()
+}
+
+/// VERA commander mode: revoke-all (`RevokeAllDelegations`, Ctrl+Shift+G).
+/// One `RevokeAssets` with the union of every live group of the local
+/// house; the takeover toggle state is irrelevant. Works whenever groups
+/// live; a house with none, a match without
+/// `[gameplay] commander_mode` and every other owner are no-ops.
+fn revoke_all_delegations(state: &mut AppState) {
+    if !state.match_state.commander_mode_enabled {
+        return;
+    }
+    let Some(owner_name) = preferred_local_owner(state) else {
+        return;
+    };
+    let Some(runtime) = state.match_state.sim_runtime.runtime() else {
+        return;
+    };
+    let Some(owner) = runtime.simulation.interner().get(&owner_name) else {
+        return;
+    };
+    let Some(payload) = revoke_all_payload(&runtime.simulation, owner) else {
+        return;
+    };
+    if !super::commands::selection_input_has_capacity(state, 1) {
+        return;
+    }
+    let Some(runtime) = state.match_state.sim_runtime.write_sim(SimWrite::Command) else {
+        return;
+    };
+    crate::app::input::commands::schedule_command_in_sim(
+        &mut runtime.simulation,
+        &owner_name,
+        payload,
+    );
+}
+
+/// The one `RevokeAssets` payload revoke-all enqueues: every member id of
+/// the local house's live groups (an id sits in at most one group of its
+/// house, so the union repeats nothing). `None` while no group lives.
+/// Split from the scheduler so a test reads the same decision the enqueue
+/// makes.
+pub(crate) fn revoke_all_payload(
+    sim: &crate::sim::world::Simulation,
+    owner: InternedId,
+) -> Option<Command> {
+    let entity_ids: Vec<u64> = sim
+        .delegation()
+        .groups_of(owner)
+        .flat_map(|(_, members, _)| members.iter().copied())
+        .collect();
+    (!entity_ids.is_empty()).then(|| Command::RevokeAssets { entity_ids })
 }
 
 /// The Performance Stats boxes follow the panel the keys showed or hid.
@@ -3213,6 +3423,9 @@ pub(crate) fn reconcile_selection_order_after_sim(
         let committed: Vec<u64> = state.match_state.input.selection_order.clone();
         auto_delegate_selected(state, &committed);
     }
+    // VERA commander mode P0: the frame a factory releases its held product
+    // is the production-admission edge (below).
+    auto_admit_completed_production(state);
 }
 
 /// Reconcile the existing input owner against its bound simulation. Kept

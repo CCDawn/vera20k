@@ -178,6 +178,9 @@ impl PreparedSavedLocalView {
         input.selection_order = order;
         input.selection_order_pending = pending;
         input.follow_target = follow;
+        // The delegation frontier reseeds from the restored factories before
+        // its next edge, so a pre-save completion never delegates on load.
+        input.production_admission_held.clear();
         // ClearScene685640 and PostLoad6851D2 call734210, which resets the
         // last team slot to -1 and rewinds both click clocks. None has the
         // same next-press behavior without persisting a wall-clock Instant.
@@ -309,6 +312,12 @@ pub(crate) struct MatchInputState {
     /// arms it): the selection ids the next tactical click re-delegates.
     /// A command latch like the ferry's armed drop click.
     pub(crate) delegate_intent_target: Option<Vec<u64>>,
+    /// Commander mode's P0 auto-admission frontier (`input::dispatch` owns
+    /// the edge): the stable ids the local house's factories held as their
+    /// active build at the last committed frame. An id leaving this set is
+    /// a completed factory product; the toggle gates whether it delegates.
+    /// Local driver memory like the takeover toggle; never sim state.
+    pub(crate) production_admission_held: HashSet<u64>,
     /// Mutually-exclusive cursor-on-tactical-map targeting mode (building
     /// placement OR superweapon). Right-click clears; Options preserves it. Arming one
     /// kind clears the other.
@@ -568,6 +577,7 @@ impl MatchInputState {
             follow_target: None,
             takeover_mode: false,
             delegate_intent_target: None,
+            production_admission_held: HashSet::new(),
             targeting_mode: None,
             building_placement_preview: None,
             foundation_latch: FoundationLatch::default(),
