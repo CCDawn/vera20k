@@ -1206,13 +1206,13 @@ fn a_loaded_carryall_offers_unload() {
 
 // ---- VERA commander mode: takeover auto-delegation and manual-order reclaim ----
 
-/// Takeover auto-delegation reads one decision: with the toggle on, a
-/// completed selection of the local player's own assets becomes one
-/// `DelegateAssets` payload whose ids drop unarmed structures (a structure
-/// is delegatable only armed; units pass); with the toggle off, nothing is
-/// delegated.
+/// The explicit delegation reads one decision: a selection of the local
+/// player's own assets becomes one `DelegateAssets` payload whose ids drop
+/// unarmed structures (a structure is delegatable only armed; units pass).
+/// The takeover toggle is not an input — handing a group over is valid
+/// whatever it reads; only production admission gates on the toggle.
 #[test]
-fn takeover_delegates_owned_armed_assets_and_nothing_when_off() {
+fn delegation_payload_keeps_owned_armed_assets_whatever_the_toggle_reads() {
     let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
         return;
     };
@@ -1230,18 +1230,11 @@ fn takeover_delegates_owned_armed_assets_and_nothing_when_off() {
         [tesla, tank, gi]
     );
     assert_eq!(
-        crate::app::input::dispatch::takeover_delegate_payload(&sim, rules, owner, &selected, true,),
+        crate::app::input::dispatch::takeover_delegate_payload(&sim, rules, owner, &selected),
         Some(Command::DelegateAssets {
             entity_ids: vec![tesla, tank, gi],
             intent: crate::sim::delegation::DelegationIntent::AutoReact,
         })
-    );
-    assert_eq!(
-        crate::app::input::dispatch::takeover_delegate_payload(
-            &sim, rules, owner, &selected, false,
-        ),
-        None,
-        "takeover off delegates nothing"
     );
     // Another house's unit never rides a local delegation.
     let russian_tank = sim

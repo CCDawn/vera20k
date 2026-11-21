@@ -1,14 +1,19 @@
-//! VERA commander mode's takeover auto-delegation driver (the input
-//! selection commit edge). `reconcile_selection_order_after_sim` and
-//! `toggle_takeover_mode` own the edge itself and take the whole `AppState`
-//! (whose `platform.window` owner a headless test cannot build), so these
-//! tests drive the two production halves the edge composes — the ledger's
-//! pending→committed commit through `reconcile_selection_order_for_sim` and
-//! the `DelegateAssets` decision through `takeover_delegate_payload` — and
-//! pin the transition facts the delegation gate reads: a frame with no
-//! `ObjectSelected` lifecycle outputs (a box/click/type select) commits and
-//! delegates; a queued-but-unconsumed snapshot and a logic-select-only frame
-//! open no commit edge.
+//! VERA commander mode's delegation decisions. Selecting never delegates:
+//! the selection ledger commits neutrally — a box/click/type select
+//! commits in any toggle state and moves no delegation state (the old
+//! commit-edge delegation and the arming grab are gone from
+//! `reconcile_selection_order_after_sim` and `toggle_takeover_mode`), and
+//! handing a group over is the one explicit `DelegateAssets` decision
+//! through `takeover_delegate_payload`, which reads no toggle state (the
+//! toggle governs P0 production admission alone). Those owners take the
+//! whole `AppState` (whose `platform.window` owner a headless test cannot
+//! build), so these tests drive the production halves — the ledger's
+//! pending→committed commit through `reconcile_selection_order_for_sim`,
+//! the explicit handover decision through `takeover_delegate_payload` —
+//! and pin: a selection commit delegates nothing, the explicit decision
+//! fires on the committed selection whatever the toggle reads, a standing
+//! selection is never auto-delegated, and logic-select frames stay plain
+//! ledger commits.
 
 use super::{
     production_admission_payload, reconcile_selection_order_for_sim, revoke_all_payload,
@@ -54,12 +59,14 @@ fn fixture() -> (Simulation, RuleSet, InternedId) {
     (sim, rules, owner)
 }
 
-/// The live-play bug: a box/click select commits through the input ledger on
-/// a frame with no `ObjectSelected` lifecycle outputs, and exactly that
-/// commit — not a logic Select — yields the takeover delegation payload.
-/// While the snapshot is still queued nothing commits, so nothing delegates.
+/// The killed bug class: a box/click select commits through the input
+/// ledger on a frame with no `ObjectSelected` lifecycle outputs, and that
+/// commit used to be the takeover delegation edge — touching a unit stole
+/// it from the player ("碰谁抢谁"). The commit is neutral now: the ledger
+/// still ends pending→committed exactly as before, and no delegation state
+/// moves — the selection stays the player's own, whatever the toggle reads.
 #[test]
-fn input_select_commit_without_logic_selects_reaches_the_delegation_payload() {
+fn input_select_commit_delegates_nothing() {
     let (mut sim, rules, owner) = fixture();
     let mut input = MatchInputState::new(Default::default());
     // What apply_selection_mutation leaves behind: the new order, still
@@ -76,15 +83,14 @@ fn input_select_commit_without_logic_selects_reaches_the_delegation_payload() {
     )
     .is_some());
 
-    // The queued frame: the snapshot has not consumed, so no commit edge.
+    // The queued frame: the snapshot has not consumed, so nothing commits.
     reconcile_selection_order_for_sim(&mut input, &sim, Some(&rules), &[]);
     assert!(input.selection_order_pending);
     assert!(input.selection_committed.is_none());
 
     // The frame that consumes the snapshot carries no ObjectSelected output:
     // the frame boundary extracts the frame-ingress command, the world
-    // applies it, the selected bits commit and the delegation payload
-    // follows.
+    // applies it, the selected bits commit — and nothing delegates.
     assert_eq!(sim.take_due_commands().len(), 1);
     assert!(sim.apply_command(
         "local",
@@ -104,26 +110,21 @@ fn input_select_commit_without_logic_selects_reaches_the_delegation_payload() {
         .order
         .clone();
     assert_eq!(committed, [1, 2]);
-    assert_eq!(
-        takeover_delegate_payload(&sim, &rules, owner, &committed, true),
-        Some(Command::DelegateAssets {
-            entity_ids: vec![1, 2],
-            intent: DelegationIntent::AutoReact,
-        })
-    );
-    assert_eq!(
-        takeover_delegate_payload(&sim, &rules, owner, &committed, false),
-        None,
-        "the toggle off delegates nothing"
-    );
+    // The commit left the delegation registry alone: nothing the player
+    // selected sits in the lieutenant's hands.
+    assert!(!sim.delegation().is_delegated(owner, 1));
+    assert!(!sim.delegation().is_delegated(owner, 2));
+    assert!(sim.delegation().groups_of(owner).next().is_none());
 }
 
-/// Select-first, toggle-second: the committed ledger survives the frames
-/// between the selection and the arming press, and the arming read
-/// (`selection_committed.order`) is a delegable payload the moment the
-/// toggle arms.
+/// The explicit handover: the `DelegateSelection` command reads the
+/// committed selection the player holds and asks the payload owner for the
+/// one `DelegateAssets` decision. The takeover toggle is not an input of
+/// it — handing a group over is valid with the toggle armed or not; the
+/// toggle governs production admission alone, which stays silent with it
+/// off.
 #[test]
-fn standing_committed_selection_stays_delegable_until_the_toggle_arms() {
+fn explicit_delegate_selection_answers_for_the_committed_selection() {
     let (mut sim, rules, owner) = fixture();
     let mut input = MatchInputState::new(Default::default());
     input.selection_order = vec![1, 2];
@@ -139,8 +140,56 @@ fn standing_committed_selection_stays_delegable_until_the_toggle_arms() {
     reconcile_selection_order_for_sim(&mut input, &sim, Some(&rules), &[]);
     assert!(!input.selection_order_pending);
 
-    // Frames pass with nothing new; the standing committed selection the
-    // arming reads does not move.
+    // Frames pass with nothing new; the committed selection the explicit
+    // command reads does not move, and the payload decision is the same
+    // whatever the toggle state the player left behind.
+    reconcile_selection_order_for_sim(&mut input, &sim, Some(&rules), &[]);
+    let committed = input
+        .selection_committed
+        .as_ref()
+        .expect("still committed")
+        .order
+        .clone();
+    assert_eq!(committed, [1, 2]);
+    assert_eq!(
+        takeover_delegate_payload(&sim, &rules, owner, &committed),
+        Some(Command::DelegateAssets {
+            entity_ids: vec![1, 2],
+            intent: DelegationIntent::AutoReact,
+        })
+    );
+    // The toggle still governs production admission alone: off, a factory
+    // completion delegates nothing while the manual handover above stays
+    // valid.
+    assert_eq!(
+        production_admission_payload(&sim, &rules, owner, &[3], false),
+        None
+    );
+}
+
+/// A standing committed selection is never auto-delegated — not at toggle
+/// arming (arming grabs nothing), not on later frames: it persists as the
+/// player's own inspect-and-manage state, and only the explicit
+/// `DelegateSelection` decision (pinned above) can hand it over.
+#[test]
+fn standing_committed_selection_is_never_auto_delegated() {
+    let (mut sim, rules, owner) = fixture();
+    let mut input = MatchInputState::new(Default::default());
+    input.selection_order = vec![1, 2];
+    input.selection_order_pending = true;
+    assert!(sim.apply_command(
+        "local",
+        &Command::Select {
+            entity_ids: vec![1, 2],
+            additive: false,
+        },
+        Some(&rules),
+    ));
+    reconcile_selection_order_for_sim(&mut input, &sim, Some(&rules), &[]);
+    assert!(!input.selection_order_pending);
+
+    // Frames pass with nothing new: the standing committed selection the
+    // player holds neither moves nor delegates itself.
     reconcile_selection_order_for_sim(&mut input, &sim, Some(&rules), &[]);
     let standing = input
         .selection_committed
@@ -149,22 +198,16 @@ fn standing_committed_selection_stays_delegable_until_the_toggle_arms() {
         .order
         .clone();
     assert_eq!(standing, [1, 2]);
-    assert_eq!(
-        takeover_delegate_payload(&sim, &rules, owner, &standing, true),
-        Some(Command::DelegateAssets {
-            entity_ids: vec![1, 2],
-            intent: DelegationIntent::AutoReact,
-        })
-    );
+    assert!(sim.delegation().groups_of(owner).next().is_none());
 }
 
-/// The old driver delegated any frame with logic Selects. A logic Select
-/// lands in a ledger that is not pending (crew, parasite, planning
-/// reselects), so no pending→committed transition happens and the commit
-/// edge the delegation gate reads never opens on such a frame.
+/// A logic Select (crew, parasite, planning reselects) lands in a ledger
+/// that is not pending. The reconcile still admits it into the committed
+/// ledger, and like every selection frame it opens no delegation edge —
+/// nothing here reaches the lieutenant.
 #[test]
-fn logic_select_frames_open_no_commit_edge() {
-    let (mut sim, rules, _owner) = fixture();
+fn logic_select_frames_commit_the_ledger_and_delegate_nothing() {
+    let (mut sim, rules, owner) = fixture();
     let mut input = MatchInputState::new(Default::default());
     assert!(!input.selection_order_pending);
 
@@ -175,11 +218,12 @@ fn logic_select_frames_open_no_commit_edge() {
         .selection
         .set_selected_for_test(true);
     reconcile_selection_order_for_sim(&mut input, &sim, Some(&rules), &[1]);
-    // Native reconcile admits the logic Select into the committed ledger,
-    // yet the ledger was never pending: no commit edge, no delegation.
+    // Native reconcile admits the logic Select into the committed ledger;
+    // no frame state here hands anything over.
     assert!(!input.selection_order_pending);
     assert_eq!(input.selection_order, [1]);
     assert!(input.selection_committed.is_some());
+    assert!(!sim.delegation().is_delegated(owner, 1));
 }
 
 /// The P0 production-admission decision: a completed factory product with

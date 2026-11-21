@@ -2352,13 +2352,20 @@ fn dispatch_retail_hotkey(state: &mut AppState, command: HotkeyCommand) {
         // VERA commander mode: take every delegated asset of the local house
         // back in one command, whatever the takeover toggle reads.
         HotkeyCommand::RevokeAllDelegations => revoke_all_delegations(state),
+        // VERA commander mode: hand the current committed selection to the
+        // lieutenant in one explicit command. A selection itself never
+        // delegates — only this command hands a group over.
+        HotkeyCommand::DelegateSelection => delegate_selection(state),
     }
 }
 
 /// VERA commander mode: the takeover toggle (`DelegateToAi`, Ctrl+G, and the
 /// bottom command bar's takeover button). Local HUD state like the planning
 /// mode: it never enters the command stream, and turning it off leaves the
-/// existing delegations in place. No-op without
+/// existing delegations in place. It governs production takeover alone —
+/// the P0 factory-completion admission below reads it; selections never
+/// did (arming grabs nothing; handing a group over is the explicit
+/// `DelegateSelection` command). No-op without
 /// `[gameplay] commander_mode`.
 pub(crate) fn toggle_takeover_mode(state: &mut AppState) {
     // Diagnostic, remove once the takeover no-show is named.
@@ -2371,21 +2378,31 @@ pub(crate) fn toggle_takeover_mode(state: &mut AppState) {
         return;
     }
     state.match_state.input.takeover_mode = !state.match_state.input.takeover_mode;
-    if state.match_state.input.takeover_mode {
-        // Arming with a standing selection delegates it at once: the player
-        // selects first, presses the takeover toggle second. Selections made
-        // after arming hand over at their commit (the reconcile edge below).
-        let standing: Vec<u64> = state
-            .match_state
-            .input
-            .selection_committed
-            .as_ref()
-            .map(|committed| committed.order.clone())
-            .unwrap_or_default();
-        if !standing.is_empty() {
-            auto_delegate_selected(state, &standing);
-        }
+}
+
+/// VERA commander mode: hand the current committed selection to the
+/// lieutenant (`DelegateSelection`, Alt+Shift+G) — the one explicit
+/// delegation command. Selecting never delegates, so this reads the
+/// selection ledger the player holds (`selection_committed`, falling back
+/// to the raw order for the frame a commit is still settling) and enqueues
+/// through [`auto_delegate_selected`], the payload owner. Gated on
+/// `[gameplay] commander_mode` alone: the takeover toggle governs
+/// production admission, not manual handovers.
+fn delegate_selection(state: &mut AppState) {
+    if !state.match_state.commander_mode_enabled {
+        return;
     }
+    let selected: Vec<u64> = state
+        .match_state
+        .input
+        .selection_committed
+        .as_ref()
+        .map(|committed| committed.order.clone())
+        .unwrap_or_else(|| state.match_state.input.selection_order.clone());
+    if selected.is_empty() {
+        return;
+    }
+    auto_delegate_selected(state, &selected);
 }
 
 /// VERA commander mode: cycle the lieutenant's global posture (defend ->
@@ -2479,27 +2496,20 @@ pub(crate) fn delegatable_owned_ids(
         .collect()
 }
 
-/// VERA commander mode: delegate `selected` — this frame's logic Selects —
-/// to the lieutenant while the takeover toggle is on. One `DelegateAssets`
-/// command with the owned, armed subset; nothing is enqueued when none
-/// qualify or the toggle is off. Runs from the post-sim selection
-/// reconciliation, so box, click and type selects all land here.
+/// Enqueue the delegation of `selected` to the lieutenant: one
+/// `DelegateAssets` command with the owned, armed subset; nothing is
+/// enqueued when none qualify. The delegation payload owner — the explicit
+/// `DelegateSelection` command drives it with the selection the player
+/// holds; selection commits never call it, so nothing here is automatic.
 fn auto_delegate_selected(state: &mut AppState, selected: &[u64]) {
     let Some(owner_name) = preferred_local_owner(state) else {
         // Diagnostic, remove once the takeover silence is named.
         log::info!("[COMMANDER] auto-delegate skip: no local owner");
         return;
     };
-    let takeover_mode = state.match_state.input.takeover_mode;
     let payload = state.match_state.sim_runtime.runtime().and_then(|runtime| {
         let owner = runtime.simulation.interner().get(&owner_name)?;
-        takeover_delegate_payload(
-            &runtime.simulation,
-            &runtime.resources.rules,
-            owner,
-            selected,
-            takeover_mode,
-        )
+        takeover_delegate_payload(&runtime.simulation, &runtime.resources.rules, owner, selected)
     });
     let Some(payload) = payload else {
         // Diagnostic, remove once the takeover silence is named.
@@ -2528,20 +2538,17 @@ fn auto_delegate_selected(state: &mut AppState, selected: &[u64]) {
     log::info!("[COMMANDER] auto-delegate enqueued owner={owner_name} seq={scheduled:?}");
 }
 
-/// The one `DelegateAssets` payload the takeover auto-delegation enqueues
-/// for a completing selection — `None` with the toggle off or when no owned
-/// delegatable member qualifies. Split from the scheduler so a test reads
-/// the same decision the enqueue makes.
+/// The one `DelegateAssets` payload a delegation of `selected` enqueues —
+/// `None` when no owned delegatable member qualifies. Split from the
+/// scheduler so a test reads the same decision the enqueue makes. The
+/// takeover toggle is not an input: manual handovers are valid whatever it
+/// reads, and only P0 production admission gates on it.
 pub(crate) fn takeover_delegate_payload(
     sim: &crate::sim::world::Simulation,
     rules: &crate::rules::ruleset::RuleSet,
     owner: InternedId,
     selected: &[u64],
-    takeover_mode: bool,
 ) -> Option<Command> {
-    if !takeover_mode {
-        return None;
-    }
     let ids = delegatable_owned_ids(sim, rules, owner, selected);
     if ids.is_empty() {
         // Diagnostic, remove once the takeover silence is named.
@@ -3389,7 +3396,6 @@ pub(crate) fn reconcile_selection_order_after_sim(
         return;
     };
     let selected = logic_selects(outputs);
-    let selection_was_pending = state.match_state.input.selection_order_pending;
     reconcile_selection_order_for_sim(
         &mut state.match_state.input,
         &runtime.simulation,
@@ -3407,22 +3413,10 @@ pub(crate) fn reconcile_selection_order_after_sim(
             .simulation
             .flash_selected_for_current_player(&selected, &runtime.resources.rules);
     }
-    // VERA commander mode: the frame a selection command commits is the
-    // delegation edge. Input selects (box, click, type select) apply as
-    // Select snapshots that raise no ObjectSelected — that output is
-    // logic-select-only (crew, parasite, planning reselects) — so the
-    // ledger's pending→committed transition, not the frame's logic Selects,
-    // is what hands the player's own delegatable assets to the lieutenant
-    // while the takeover toggle is on. Arming the toggle with a standing
-    // selection delegates it in `toggle_takeover_mode`.
-    if state.match_state.input.takeover_mode
-        && selection_was_pending
-        && !state.match_state.input.selection_order_pending
-        && !state.match_state.input.selection_order.is_empty()
-    {
-        let committed: Vec<u64> = state.match_state.input.selection_order.clone();
-        auto_delegate_selected(state, &committed);
-    }
+    // Selections never delegate on their own: a selection commit is neutral
+    // player state (inspect, manage, regroup). Handing a group to the
+    // lieutenant is the one explicit `DelegateSelection` command
+    // (`delegate_selection`), whatever the takeover toggle reads.
     // VERA commander mode P0: the frame a factory releases its held product
     // is the production-admission edge (below).
     auto_admit_completed_production(state);
