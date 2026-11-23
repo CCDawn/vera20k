@@ -2411,12 +2411,19 @@ fn delegate_selection(state: &mut AppState) {
 pub(crate) fn cycle_lieutenant_stance(state: &mut AppState) {
     use crate::super_ai::LieutenantStance;
     let Some(lieutenant) = state.match_state.lieutenant.as_mut() else {
+        // Diagnostic, remove once the stance button is confirmed live.
+        log::info!(
+            "[COMMANDER] stance cycle dropped: no seated lieutenant (enabled={})",
+            state.match_state.commander_mode_enabled
+        );
         return;
     };
     let next = match lieutenant.stance() {
         LieutenantStance::Defend => LieutenantStance::Attack,
         LieutenantStance::Attack => LieutenantStance::Defend,
     };
+    // Diagnostic, remove once the stance button is confirmed live.
+    log::info!("[COMMANDER] stance -> {next:?}");
     lieutenant.set_stance(next);
 }
 

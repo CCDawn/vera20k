@@ -130,10 +130,14 @@ impl MatchState {
     /// defense persona (`docs/defense-ai.md`). Every install also lands the
     /// sim's defense-map form verdict for the defeat gate, switch off
     /// included. With `commander_mode_enabled` the install also seats the
-    /// local house's [`crate::super_ai::Lieutenant`].
+    /// local house's [`crate::super_ai::Lieutenant`], carrying the seated
+    /// lieutenant's stance over: the posture is the local player's own
+    /// preference, so a rebuild (a restore above all) must not reset it to
+    /// the default.
     pub(crate) fn rebuild_super_players(&mut self) {
         let defense_ai = self.defense_ai_enabled;
         let commander_mode = self.commander_mode_enabled;
+        let stance = self.lieutenant.as_ref().map(crate::super_ai::Lieutenant::stance);
         let (super_players, lieutenant) = self
             .sim_runtime
             .home_runtime_mut()
@@ -144,7 +148,13 @@ impl MatchState {
                     let simulation = &rt.simulation;
                     scenario_local_owner(simulation)
                         .and_then(|owner| simulation.interner().get(owner))
-                        .map(crate::super_ai::Lieutenant::new)
+                        .map(|owner| {
+                            let mut lieutenant = crate::super_ai::Lieutenant::new(owner);
+                            if let Some(stance) = stance {
+                                lieutenant.set_stance(stance);
+                            }
+                            lieutenant
+                        })
                 } else {
                     None
                 };
