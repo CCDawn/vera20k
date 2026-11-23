@@ -3770,8 +3770,10 @@ pub struct SuperAi {
     /// Earliest tick the corridor fort track may queue another gun past
     /// the anchors' floors; see [`DEFENSE_CORRIDOR_GUN_WINDOW`]. The base
     /// anchors' (objective and bearing) own clock — the corridor chain
-    /// reads [`Self::corridor_window_due`]. Pinned state, never read from
-    /// the runtime.
+    /// reads [`Self::corridor_window_due`]. The persona's surplus-lift
+    /// towers ("富余才无限造") read and rearm the same clock: the caps-off
+    /// yard rung paces on the anchors' window, no second clock. Pinned
+    /// state, never read from the runtime.
     fort_gun_window_due: u32,
     /// Earliest tick the corridor chain — the stones and the walk links'
     /// towers — may queue its next build; see
@@ -3797,6 +3799,20 @@ pub struct SuperAi {
     /// result, `NAME@route` comma-joined (`-` when the walk rested).
     /// Read-only; never feeds a decision.
     gun_want_note: String,
+    /// The last [`Self::defense_gun_wants`] walk's surplus-lift wants:
+    /// bit `i` set when want `i` answered for the settled row's past-cap
+    /// yard ("富余才无限造"). The gun loop arms the anchors' window only
+    /// on filing one — a right-of-way quota fill stays unpaced.
+    /// Recomputed every walk; zero for the battle houses and the takeover
+    /// brain. Pinned state, never read from the runtime.
+    gun_lift_mask: u64,
+    /// The last [`Self::build_ladder_pass`] read of the surplus lift's
+    /// arming ("富余才无限造"): the persona stands, the tech ladder has
+    /// stood and the wallet runs the late sink — the yard rows' caps are
+    /// off. Latched for the `[DEF-AI]` telemetry row's `surplus` field;
+    /// the gun wants read the live gates each walk. Pinned state, never
+    /// read from the runtime.
+    surplus_lift_armed: bool,
     /// The structure the repair limb switched repair on for: the command is
     /// a toggle (a re-issue would switch the repair back off), so the
     /// activation latches until the building's repair byte reads off again
@@ -4153,6 +4169,8 @@ impl SuperAi {
             corridor_link_sites: Vec::new(),
             telemetry_due: 0,
             gun_want_note: String::from("-"),
+            gun_lift_mask: 0,
+            surplus_lift_armed: false,
             repairing_structure: None,
             repair_due: 0,
             now_tick: 0,
@@ -6799,6 +6817,23 @@ impl SuperAi {
             .houses()
             .get(&self.house)
             .is_some_and(|house| sim.interner().resolve(house.house_type_id()) == "French");
+        // The corridor track's tech gate, hoisted: the surplus lift (the
+        // persona's caps-off tower rung, "富余才无限造") reads the same
+        // gate inside [`Self::defense_gun_wants`], so the read is computed
+        // once here and passed in — the radar and the battle lab stand
+        // before either limb may spend past the caps.
+        let lab_gated_row = opening
+            .vehicles
+            .iter()
+            .chain(opening.infantry.iter())
+            .any(|entry| entry.needs == Some(opening.battle_lab));
+        let tech_open = !radar_standing.is_empty()
+            && (!lab_gated_row
+                || self.count_structures_of_type(sim, opening.battle_lab) >= 1);
+        // The surplus lift's latch for the `[DEF-AI]` telemetry row: the
+        // persona stands, the tech ladder has stood and the wallet runs
+        // the late sink. The gun wants below read the live gates.
+        self.surplus_lift_armed = self.defense.is_some() && late_sink && tech_open;
         let gun_wants = self.defense_gun_wants(
             sim,
             rules,
@@ -6806,6 +6841,7 @@ impl SuperAi {
             &bases,
             tick,
             late_sink,
+            tech_open,
             &radar_standing,
             french_house,
         );
@@ -7060,7 +7096,8 @@ impl SuperAi {
             }
 
             if any_tank && grid_black {
-                // The corridor track's tech gate: the chain's stones and
+                // The corridor track's tech gate (hoisted above, shared
+                // with the surplus lift): the chain's stones and
                 // fort towers hold the one building slot only once the
                 // side's science ladder has stood. A flush wallet ladders
                 // the corridor every tick ahead of the ladder walk below,
@@ -7069,15 +7106,8 @@ impl SuperAi {
                 // reached their rungs, and the cheap pillbox laddered
                 // alone. The walls above keep their right of way and the
                 // yard gun rows below keep theirs: the gate bends the
-                // corridor track only.
-                let lab_gated_row = opening
-                    .vehicles
-                    .iter()
-                    .chain(opening.infantry.iter())
-                    .any(|entry| entry.needs == Some(opening.battle_lab));
-                let tech_open = !radar_standing.is_empty()
-                    && (!lab_gated_row
-                        || self.count_structures_of_type(sim, opening.battle_lab) >= 1);
+                // corridor track and the surplus lift only.
+                //
                 // The corridor stone arm (D2-F): the frontier links the
                 // corridor program marked owe a `BaseNormal=yes` stone
                 // before any tower — the towers carry no build area out,
@@ -7160,7 +7190,7 @@ impl SuperAi {
                         return vec![CommandEnvelope::new(self.house, at, command)];
                     }
                 }
-                for (name, route) in gun_wants {
+                for (index, (name, route)) in gun_wants.into_iter().enumerate() {
                     // The tech gate holds the corridor's own towers out
                     // with the stones; the yard rows keep their right of
                     // way.
@@ -7208,6 +7238,18 @@ impl SuperAi {
                             } else {
                                 self.fort_gun_window_due = tick + DEFENSE_CORRIDOR_GUN_WINDOW;
                             }
+                        } else if index < u64::BITS as usize
+                            && self.gun_lift_mask & (1u64 << index) != 0
+                        {
+                            // The surplus tower's pace ("富余才无限造"):
+                            // the past-cap yard tower arms the anchors' own
+                            // window — the clock the lift read in
+                            // [`Self::defense_gun_wants`] — so the
+                            // unlimited rung queues one tower per window
+                            // and the growth tail keeps its slots between
+                            // them. A right-of-way quota fill leaves the
+                            // window alone.
+                            self.fort_gun_window_due = tick + DEFENSE_CORRIDOR_GUN_WINDOW;
                         }
                         self.placement_intent = Some((type_id, route));
                         return vec![CommandEnvelope::new(self.house, at, command)];
@@ -14396,6 +14438,10 @@ impl SuperAi {
             })
             .flatten();
         let objhp = objhp.map_or_else(|| "-".to_string(), |value| value.to_string());
+        // The surplus lift's latch ("富余才无限造"): Y once the last build
+        // pass read persona, tech standing and the late sink together —
+        // the caps are off the yard rows.
+        let surplus = if self.surplus_lift_armed { "Y" } else { "N" };
         let queue = vera20k_core::sim::production::queue_view_for_owner(sim, rules, &owner);
         let building = queue
             .iter()
@@ -14422,7 +14468,7 @@ impl SuperAi {
             .map(|item| sim.interner().resolve(item.type_id))
             .unwrap_or("-");
         log::info!(
-            "[DEF-AI] tick={tick} house={owner} stance={stance} power={output}/{drain} credits={credits} \
+            "[DEF-AI] tick={tick} house={owner} stance={stance} power={output}/{drain} credits={credits} surplus={surplus} \
              ring={ring_posts}/{ring_slots} idle={idle} combat={combat} \
              corridor=entries:{entries} stones:{stones} guns:{guns} \
              intercept=s:{sorties} w:{withdraws} build={building} unit={unit} air={air} \
@@ -14440,6 +14486,20 @@ impl SuperAi {
     /// the wall ring guards is never a naked foundation while the home
     /// ring arms. The house-wide bounds still cap the program — the split
     /// moves guns, never inflates them.
+    ///
+    /// The surplus lift ("富余才无限造") rides on top: with the persona
+    /// adopted, the tech ladder stood (the caller's `tech_open` — the same
+    /// read the corridor track gates on) and the wallet in the late sink,
+    /// the per-yard tiers and the house-wide bounds stop terminating a
+    /// row — the settled row keeps answering for the yard furthest under
+    /// its tier, so towers continue house-wide without bound. The lift is
+    /// armed only while the anchors' pacing window
+    /// ([`Self::fort_gun_window_due`]) stands open, and the gun loop arms
+    /// the window again where the surplus tower files, so the unlimited
+    /// rung takes one building slot per window. A yard still under its
+    /// tier keeps the quota's right of way — window-free, surplus or not —
+    /// and before the tech stands the caps hold exactly as the census fix
+    /// set them.
     ///
     /// The defense persona's fortification branch (D2-B/D2-E/D2-F) rides
     /// past the yard rows: the fort anchors — the protected objective,
@@ -14470,10 +14530,23 @@ impl SuperAi {
         bases: &[(i16, i16)],
         tick: u32,
         late_sink: bool,
+        tech_open: bool,
         radar_class: &[&'static str],
         french_house: bool,
     ) -> Vec<(&'static str, PlacementRoute)> {
         let yards: Vec<(i16, i16)> = bases.to_vec();
+        // The surplus lift's arm ("富余才无限造"): persona, tech standing
+        // and the late sink together take the caps off the yard rows; the
+        // anchors' window paces the past-cap answers (the same clock the
+        // fort track reads below). The battle houses and the takeover
+        // brain arm nothing — their rows keep the caps byte for byte.
+        let surplus_lift = self.defense.is_some() && late_sink && tech_open;
+        let lift_window_open = tick >= self.fort_gun_window_due;
+        // The walk's lift marks: bit i set when want i answered past the
+        // caps, so the gun loop arms the window on the filed surplus
+        // tower only.
+        let mut lift_mask: u64 = 0;
+        let mut want_slot: usize = 0;
         // The fort anchors and the corridor program join only while the
         // persona is adopted; the battle read keeps the yard list
         // verbatim. Each anchor carries the wave source it faces (the
@@ -14581,14 +14654,16 @@ impl SuperAi {
                 // The yards' own caps, read over each yard's placement
                 // reach ([`GUN_CENSUS_RADIUS`]): the fort track keeps its
                 // own books from here on, so a corridor campaign can no
-                // longer eat a yard's quota.
+                // longer eat a yard's quota. The surplus lift reads no
+                // bound: the house-wide cap stops terminating the row.
                 if !gate
-                    || self.count_structures_of_type_near_any(
-                        sim,
-                        name,
-                        &yards,
-                        GUN_CENSUS_RADIUS,
-                    ) >= global_bound
+                    || (!surplus_lift
+                        && self.count_structures_of_type_near_any(
+                            sim,
+                            name,
+                            &yards,
+                            GUN_CENSUS_RADIUS,
+                        ) >= global_bound)
                 {
                     return None;
                 }
@@ -14597,29 +14672,54 @@ impl SuperAi {
                         < OUTPOST_GUN_FLOOR.min(per_yard)
                 };
                 if (1..yards.len()).any(|index| under_floor(index)) {
+                    want_slot += 1;
                     return Some((name, PlacementRoute::Expansion));
                 }
-                (0..yards.len())
-                    .find(|&index| {
-                        self.count_structures_of_type_near(
-                            sim,
-                            name,
-                            yards[index],
-                            GUN_CENSUS_RADIUS,
-                        ) < per_yard
-                    })
-                    .map(|index| {
-                        (
-                            name,
-                            if index >= 1 {
-                                PlacementRoute::Expansion
-                            } else {
-                                PlacementRoute::Home
-                            },
-                        )
-                    })
+                let route_for = |index: usize| {
+                    if index >= 1 {
+                        PlacementRoute::Expansion
+                    } else {
+                        PlacementRoute::Home
+                    }
+                };
+                // The base quota's right of way: a yard under its tier
+                // claims the row as before, window-free — surplus or not.
+                if let Some(index) = (0..yards.len()).find(|&index| {
+                    self.count_structures_of_type_near(
+                        sim,
+                        name,
+                        yards[index],
+                        GUN_CENSUS_RADIUS,
+                    ) < per_yard
+                }) {
+                    want_slot += 1;
+                    return Some((name, route_for(index)));
+                }
+                // The surplus lift ("富余才无限造"): the settled row keeps
+                // answering for the yard furthest under its tier — past
+                // the tiers and the bound both — paced by the anchors'
+                // window so the unlimited rung cannot hold the one slot.
+                if !surplus_lift || !lift_window_open {
+                    return None;
+                }
+                let Some(index) = (0..yards.len()).min_by_key(|&index| {
+                    self.count_structures_of_type_near(
+                        sim,
+                        name,
+                        yards[index],
+                        GUN_CENSUS_RADIUS,
+                    )
+                }) else {
+                    return None;
+                };
+                if want_slot < u64::BITS as usize {
+                    lift_mask |= 1u64 << want_slot;
+                }
+                want_slot += 1;
+                Some((name, route_for(index)))
             })
             .collect::<Vec<_>>();
+        self.gun_lift_mask = lift_mask;
         // The fort track (D2-E): the anchors' guns are money- and
         // grid-gated from here on. Each standing anchor — objective,
         // bearing or corridor link — asks for the one gun its ring
@@ -29778,7 +29878,17 @@ mod tests {
         // Peace quotas; no radar stands, so the heavy row's gate stays
         // closed and the read is the AA and pillbox rows alone.
         let wants =
-            ai.defense_gun_wants(&sim, &rules, opening, &bases, 0, false, &["GAAIRC"], false);
+            ai.defense_gun_wants(
+                &sim,
+                &rules,
+                opening,
+                &bases,
+                0,
+                false,
+                false,
+                &["GAAIRC"],
+                false,
+            );
         assert_eq!(
             wants.iter().find(|(name, _)| *name == "GAPILL"),
             Some(&("GAPILL", PlacementRoute::Expansion)),
@@ -29788,7 +29898,17 @@ mod tests {
         sim.spawn_object_at_height("GAPILL", &ai_owner, 29, 20, 0, 0, &rules)
             .expect("the outpost pillbox stands");
         let wants =
-            ai.defense_gun_wants(&sim, &rules, opening, &bases, 0, false, &["GAAIRC"], false);
+            ai.defense_gun_wants(
+                &sim,
+                &rules,
+                opening,
+                &bases,
+                0,
+                false,
+                false,
+                &["GAAIRC"],
+                false,
+            );
         assert_eq!(
             wants.iter().find(|(name, _)| *name == "GAPILL"),
             Some(&("GAPILL", PlacementRoute::Home)),
@@ -29824,7 +29944,17 @@ mod tests {
         sim.spawn_object_at_height("GAPILL", &ai_owner, 36, 10, 0, 0, &rules)
             .expect("the far gun stands");
         let wants =
-            ai.defense_gun_wants(&sim, &rules, opening, &bases, 0, false, &["GAAIRC"], false);
+            ai.defense_gun_wants(
+                &sim,
+                &rules,
+                opening,
+                &bases,
+                0,
+                false,
+                false,
+                &["GAAIRC"],
+                false,
+            );
         assert!(
             wants.iter().any(|&(name, _)| name == "GAPILL"),
             "a gun the placement scan cannot reach does not bench the quota: {wants:?}"
@@ -29837,10 +29967,69 @@ mod tests {
         sim.spawn_object_at_height("GAPILL", &ai_owner, 24, 13, 0, 0, &rules)
             .expect("the second reach gun stands");
         let wants =
-            ai.defense_gun_wants(&sim, &rules, opening, &bases, 0, false, &["GAAIRC"], false);
+            ai.defense_gun_wants(
+                &sim,
+                &rules,
+                opening,
+                &bases,
+                0,
+                false,
+                false,
+                &["GAAIRC"],
+                false,
+            );
         assert!(
             wants.iter().all(|&(name, _)| name != "GAPILL"),
             "guns the placement reach counts settle the quota: {wants:?}"
+        );
+    }
+
+    /// The surplus lift ("富余才无限造"): with the persona adopted and the
+    /// tech and late-sink gates passed, a settled quota keeps answering —
+    /// the yard furthest under its tier claims the row past the caps (the
+    /// anchors' window stands open at tick 0). The same settled world
+    /// without the surplus rests the row, exactly as the census boundary
+    /// above leaves it.
+    #[test]
+    fn the_surplus_lift_keeps_a_settled_row_answering() {
+        let (mut sim, rules, ai_house, _enemy) = defense_world_with(
+            "[BuildingTypes]\n1=GACNST\n2=GAPILL\n\
+             [GACNST]\nStrength=1000\nFoundation=1x1\nCost=2000\nTechLevel=1\n\
+             [GAPILL]\nStrength=400\nFoundation=1x1\nCost=500\nTechLevel=1\n",
+            "",
+        );
+        let ai_owner = sim.interner().resolve(ai_house).to_string();
+        sim.spawn_object_at_height("GACNST", &ai_owner, 10, 10, 0, 0, &rules)
+            .expect("the home yard stands");
+        let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
+        ai.enable_defense_personality(super::DefenseStance::IndependentZone);
+        let opening = OPENINGS
+            .iter()
+            .find(|opening| opening.construction_yard == "GACNST")
+            .expect("the Allied opening");
+        let bases = [(10_i16, 10_i16)];
+        // The peace row settles: two guns inside the placement reach.
+        sim.spawn_object_at_height("GAPILL", &ai_owner, 22, 10, 0, 0, &rules)
+            .expect("the first reach gun stands");
+        sim.spawn_object_at_height("GAPILL", &ai_owner, 24, 13, 0, 0, &rules)
+            .expect("the second reach gun stands");
+        // Without the surplus the settled row rests.
+        let wants = ai.defense_gun_wants(
+            &sim, &rules, opening, &bases, 0, false, false, &["GAAIRC"], false,
+        );
+        assert!(
+            wants.iter().all(|&(name, _)| name != "GAPILL"),
+            "the settled quota rests without the surplus: {wants:?}"
+        );
+        // Persona, tech standing and the late sink together: the settled
+        // row keeps answering for the yard furthest under its tier.
+        let wants = ai.defense_gun_wants(
+            &sim, &rules, opening, &bases, 0, true, true, &["GAAIRC"], false,
+        );
+        assert_eq!(
+            wants.iter().find(|&(name, _)| *name == "GAPILL"),
+            Some(&("GAPILL", PlacementRoute::Home)),
+            "the surplus lift answers the settled row past the caps: {wants:?}"
         );
     }
 
@@ -29913,7 +30102,17 @@ mod tests {
         let anchor = super::defense_bearing_anchor((10, 10), (30, 10));
         let bases = [(10_i16, 10_i16)];
         let wants =
-            ai.defense_gun_wants(&sim, &rules, opening, &bases, 0, false, &["GAAIRC"], false);
+            ai.defense_gun_wants(
+                &sim,
+                &rules,
+                opening,
+                &bases,
+                0,
+                false,
+                false,
+                &["GAAIRC"],
+                false,
+            );
         assert!(
             wants.iter().any(|&(name, route)| name == "GAPILL"
                 && route
@@ -29932,7 +30131,17 @@ mod tests {
         // home/expansion split exactly as before.
         let mut battle = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         let battle_wants =
-            battle.defense_gun_wants(&sim, &rules, opening, &bases, 0, false, &["GAAIRC"], false);
+            battle.defense_gun_wants(
+                &sim,
+                &rules,
+                opening,
+                &bases,
+                0,
+                false,
+                false,
+                &["GAAIRC"],
+                false,
+            );
         assert!(
             battle_wants
                 .iter()
@@ -29974,7 +30183,17 @@ mod tests {
         // The climb's pick alone standing nowhere: the gate stays shut —
         // the heavy row rests (the pre-fix read).
         let wants =
-            ai.defense_gun_wants(&sim, &rules, opening, &bases, 0, false, &["GAAIRC"], false);
+            ai.defense_gun_wants(
+                &sim,
+                &rules,
+                opening,
+                &bases,
+                0,
+                false,
+                false,
+                &["GAAIRC"],
+                false,
+            );
         assert!(
             wants.iter().all(|&(name, _)| name != "ATESLA"),
             "no class radar standing holds the heavy row shut: {wants:?}"
@@ -29987,6 +30206,7 @@ mod tests {
             opening,
             &bases,
             0,
+            false,
             false,
             &["GAAIRC", "AMRADR"],
             false,
@@ -30037,7 +30257,17 @@ mod tests {
         let anchor = super::defense_bearing_anchor((10, 10), (30, 10));
         let bases = [(10_i16, 10_i16)];
         let wants =
-            ai.defense_gun_wants(&sim, &rules, opening, &bases, 0, false, &["GAAIRC"], false);
+            ai.defense_gun_wants(
+                &sim,
+                &rules,
+                opening,
+                &bases,
+                0,
+                false,
+                false,
+                &["GAAIRC"],
+                false,
+            );
         assert!(
             wants.iter().any(|&(name, route)| name == "GAPILL"
                 && route
