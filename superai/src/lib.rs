@@ -994,6 +994,12 @@ const DEFENSE_CORRIDOR_AA_PER_GROUND: usize = 3;
 /// between them so a rich wallet ladders the corridor without starving
 /// the barracks and factory rungs behind the gun loop.
 const DEFENSE_CORRIDOR_GUN_WINDOW: u32 = 450;
+/// The surplus-lift towers' own pace ("富余才无限造"): ticks one past-cap
+/// yard tower rests before the next queues. It does not read or rearm the
+/// base anchors' [`DEFENSE_CORRIDOR_GUN_WINDOW`]: on one shared clock every
+/// fort tower's 450-tick rest also silenced the surplus rung, so a flush
+/// wallet laddered at the anchors' pace instead of its own.
+const DEFENSE_SURPLUS_TOWER_WINDOW: u32 = 150;
 /// The corridor track's own pace: the corridor stones and the chain
 /// links' towers no longer share the base anchors' gun window above —
 /// a base tower's 450-tick rest read as the chain's, and a ladder that
@@ -3770,11 +3776,17 @@ pub struct SuperAi {
     /// Earliest tick the corridor fort track may queue another gun past
     /// the anchors' floors; see [`DEFENSE_CORRIDOR_GUN_WINDOW`]. The base
     /// anchors' (objective and bearing) own clock — the corridor chain
-    /// reads [`Self::corridor_window_due`]. The persona's surplus-lift
-    /// towers ("富余才无限造") read and rearm the same clock: the caps-off
-    /// yard rung paces on the anchors' window, no second clock. Pinned
+    /// reads [`Self::corridor_window_due`], the persona's surplus-lift
+    /// towers ("富余才无限造") [`Self::surplus_tower_window_due`]. Pinned
     /// state, never read from the runtime.
     fort_gun_window_due: u32,
+    /// Earliest tick the surplus-lift rung may queue another past-cap yard
+    /// tower; see [`DEFENSE_SURPLUS_TOWER_WINDOW`]. The surplus towers'
+    /// own clock — it neither reads nor rearms
+    /// [`Self::fort_gun_window_due`], so a fort tower's rest does not
+    /// silence the surplus rung and a surplus tower does not slow the
+    /// anchors. Pinned state, never read from the runtime.
+    surplus_tower_window_due: u32,
     /// Earliest tick the corridor chain — the stones and the walk links'
     /// towers — may queue its next build; see
     /// [`DEFENSE_CORRIDOR_WINDOW`]. Pinned state, never read from the
@@ -4164,6 +4176,7 @@ impl SuperAi {
             mcv_abandoned: std::collections::HashMap::new(),
             placement_intent: None,
             fort_gun_window_due: 0,
+            surplus_tower_window_due: 0,
             corridor_window_due: 0,
             corridor_stones: Vec::new(),
             corridor_link_sites: Vec::new(),
@@ -7242,14 +7255,15 @@ impl SuperAi {
                             && self.gun_lift_mask & (1u64 << index) != 0
                         {
                             // The surplus tower's pace ("富余才无限造"):
-                            // the past-cap yard tower arms the anchors' own
-                            // window — the clock the lift read in
-                            // [`Self::defense_gun_wants`] — so the
-                            // unlimited rung queues one tower per window
-                            // and the growth tail keeps its slots between
-                            // them. A right-of-way quota fill leaves the
-                            // window alone.
-                            self.fort_gun_window_due = tick + DEFENSE_CORRIDOR_GUN_WINDOW;
+                            // the past-cap yard tower arms the surplus
+                            // rung's own window — the clock the lift read
+                            // in [`Self::defense_gun_wants`] — so the
+                            // unlimited rung queues one tower per
+                            // [`DEFENSE_SURPLUS_TOWER_WINDOW`] and the
+                            // growth tail keeps its slots between them.
+                            // A right-of-way quota fill leaves the window
+                            // alone.
+                            self.surplus_tower_window_due = tick + DEFENSE_SURPLUS_TOWER_WINDOW;
                         }
                         self.placement_intent = Some((type_id, route));
                         return vec![CommandEnvelope::new(self.house, at, command)];
@@ -14493,12 +14507,13 @@ impl SuperAi {
     /// the per-yard tiers and the house-wide bounds stop terminating a
     /// row — the settled row keeps answering for the yard furthest under
     /// its tier, so towers continue house-wide without bound. The lift is
-    /// armed only while the anchors' pacing window
-    /// ([`Self::fort_gun_window_due`]) stands open, and the gun loop arms
-    /// the window again where the surplus tower files, so the unlimited
-    /// rung takes one building slot per window. A yard still under its
-    /// tier keeps the quota's right of way — window-free, surplus or not —
-    /// and before the tech stands the caps hold exactly as the census fix
+    /// armed only while the surplus rung's own pacing window
+    /// ([`Self::surplus_tower_window_due`]) stands open, and the gun loop
+    /// arms that window again where the surplus tower files, so the
+    /// unlimited rung takes one building slot per window without reading
+    /// the base anchors' [`Self::fort_gun_window_due`]. A yard still under
+    /// its tier keeps the quota's right of way — window-free, surplus or
+    /// not — and before the tech stands the caps hold exactly as the census fix
     /// set them.
     ///
     /// The defense persona's fortification branch (D2-B/D2-E/D2-F) rides
@@ -14537,11 +14552,12 @@ impl SuperAi {
         let yards: Vec<(i16, i16)> = bases.to_vec();
         // The surplus lift's arm ("富余才无限造"): persona, tech standing
         // and the late sink together take the caps off the yard rows; the
-        // anchors' window paces the past-cap answers (the same clock the
-        // fort track reads below). The battle houses and the takeover
-        // brain arm nothing — their rows keep the caps byte for byte.
+        // surplus rung's own window paces the past-cap answers (not the
+        // anchors' clock the fort track reads below). The battle houses
+        // and the takeover brain arm nothing — their rows keep the caps
+        // byte for byte.
         let surplus_lift = self.defense.is_some() && late_sink && tech_open;
-        let lift_window_open = tick >= self.fort_gun_window_due;
+        let lift_window_open = tick >= self.surplus_tower_window_due;
         // The walk's lift marks: bit i set when want i answered past the
         // caps, so the gun loop arms the window on the filed surplus
         // tower only.
