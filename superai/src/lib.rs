@@ -178,9 +178,17 @@ const EXPANSION_SITE_RADIUS: i16 = 5;
 
 /// Structures within this many cells of a yard count as that base's
 /// cluster: the expansion limbs read the sub-base's power and refinery
-/// standing against this ring, and the per-base defense quotas count each
-/// yard's guns inside it.
+/// standing against this ring, and the outpost carrier's guard read counts
+/// its combat units inside it. (The gun quotas read the wider
+/// [`GUN_CENSUS_RADIUS`].)
 const BASE_CLUSTER_RADIUS: i16 = 8;
+
+/// The defense gun census reads its yard quotas over the ring the home
+/// placement scan places through ([`SITE_SEARCH_RADIUS`]): the census must
+/// see everything placement can place, or a gun landing past the yard
+/// cluster never settles its quota and the rows queue past their caps
+/// (observed: 78 standing guns against ~25 of cap).
+const GUN_CENSUS_RADIUS: i16 = SITE_SEARCH_RADIUS;
 
 /// A standing yard this close (Chebyshev) to the latched far ore field
 /// admits the remote-refinery routing around that field: a foundation the
@@ -6761,7 +6769,7 @@ impl SuperAi {
         // split across the standing yards, each base carrying its own
         // guns — the expansion yard used to stand bare while the home ring
         // held every one. A gun's base reads as the yard whose
-        // [`BASE_CLUSTER_RADIUS`] ring it stands in; with no yard at all
+        // [`GUN_CENSUS_RADIUS`] ring it stands in; with no yard at all
         // the legacy single-base behavior holds (the structure center
         // anchors a virtual base, as the old house-wide caps effectively
         // did). The heavy quota gains one tier per yard only under the
@@ -6933,6 +6941,14 @@ impl SuperAi {
                 && vera20k_core::sim::production::credits_for_owner(sim, &owner) >= ty.cost
                 && vera20k_core::sim::production::cameo_draw_state(sim, rules, self.house, ty).enabled
                 && let Some(type_id) = sim.interner().get(opening.power)
+                // The wall limb's ready-stock gate: a plant already queued
+                // or standing ready is the plant the preemption owed —
+                // queueing another while it waits for its placement only
+                // churns the slot (queue → ready → placement pause →
+                // re-queue) behind a deficit nothing but the plant itself
+                // closes.
+                && !queue.iter().any(|item| item.type_id == type_id)
+                && !ready_stock.iter().any(|item| item.type_id == type_id)
                 // The plant's own retry gate: a PRODUCE the engine
                 // silently refused (factory busy) re-files at
                 // [`BUILD_QUEUE_RETRY_TICKS`] pace, not every tick.
@@ -7165,6 +7181,14 @@ impl SuperAi {
                         && vera20k_core::sim::production::cameo_draw_state(sim, rules, self.house, ty)
                             .enabled
                         && let Some(type_id) = sim.interner().get(name)
+                        // The wall limb's ready-stock gate: a gun of this
+                        // row already queued or standing ready is the gun
+                        // the quota asked for — re-filing the row while it
+                        // waits for its placement stacks standing guns past
+                        // the caps (queue → ready → placement pause →
+                        // re-queue).
+                        && !queue.iter().any(|item| item.type_id == type_id)
+                        && !ready_stock.iter().any(|item| item.type_id == type_id)
                         // The gun's retry gate: a PRODUCE the engine
                         // silently refused re-files at
                         // [`BUILD_QUEUE_RETRY_TICKS`] pace; the next gun
@@ -14554,21 +14578,22 @@ impl SuperAi {
         let mut wants: Vec<(&'static str, PlacementRoute)> = defenses
             .iter()
             .filter_map(|&(name, per_yard, global_bound, gate)| {
-                // The yards' own caps, read over the yard clusters alone:
-                // the fort track keeps its own books from here on, so a
-                // corridor campaign can no longer eat a yard's quota.
+                // The yards' own caps, read over each yard's placement
+                // reach ([`GUN_CENSUS_RADIUS`]): the fort track keeps its
+                // own books from here on, so a corridor campaign can no
+                // longer eat a yard's quota.
                 if !gate
                     || self.count_structures_of_type_near_any(
                         sim,
                         name,
                         &yards,
-                        BASE_CLUSTER_RADIUS,
+                        GUN_CENSUS_RADIUS,
                     ) >= global_bound
                 {
                     return None;
                 }
                 let under_floor = |index: usize| {
-                    self.count_structures_of_type_near(sim, name, yards[index], BASE_CLUSTER_RADIUS)
+                    self.count_structures_of_type_near(sim, name, yards[index], GUN_CENSUS_RADIUS)
                         < OUTPOST_GUN_FLOOR.min(per_yard)
                 };
                 if (1..yards.len()).any(|index| under_floor(index)) {
@@ -14580,7 +14605,7 @@ impl SuperAi {
                             sim,
                             name,
                             yards[index],
-                            BASE_CLUSTER_RADIUS,
+                            GUN_CENSUS_RADIUS,
                         ) < per_yard
                     })
                     .map(|index| {
@@ -29768,6 +29793,54 @@ mod tests {
             wants.iter().find(|(name, _)| *name == "GAPILL"),
             Some(&("GAPILL", PlacementRoute::Home)),
             "with the floor met the home fill claims the row"
+        );
+    }
+
+    /// The gun census sees the placement reach (the un-settled quota fix):
+    /// a gun at Chebyshev 12 — outside the old yard cluster ring, inside
+    /// the [`SITE_SEARCH_RADIUS`] ring the ready gun places through —
+    /// counts toward the yard's quota, so two such guns settle the peace
+    /// row instead of queueing past it (observed: 78 standing guns against
+    /// ~25 of cap). Past the reach the quota still asks.
+    #[test]
+    fn the_gun_census_counts_within_the_placement_reach() {
+        let (mut sim, rules, ai_house, _enemy) = defense_world_with(
+            "[BuildingTypes]\n1=GACNST\n2=GAPILL\n\
+             [GACNST]\nStrength=1000\nFoundation=1x1\nCost=2000\nTechLevel=1\n\
+             [GAPILL]\nStrength=400\nFoundation=1x1\nCost=500\nTechLevel=1\n",
+            "",
+        );
+        let ai_owner = sim.interner().resolve(ai_house).to_string();
+        sim.spawn_object_at_height("GACNST", &ai_owner, 10, 10, 0, 0, &rules)
+            .expect("the home yard stands");
+        let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
+        let opening = OPENINGS
+            .iter()
+            .find(|opening| opening.construction_yard == "GACNST")
+            .expect("the Allied opening");
+        let bases = [(10_i16, 10_i16)];
+        // A gun at Chebyshev 26, past the placement reach: the quota still
+        // asks (the census reads what placement can place, not house-wide).
+        sim.spawn_object_at_height("GAPILL", &ai_owner, 36, 10, 0, 0, &rules)
+            .expect("the far gun stands");
+        let wants =
+            ai.defense_gun_wants(&sim, &rules, opening, &bases, 0, false, &["GAAIRC"], false);
+        assert!(
+            wants.iter().any(|&(name, _)| name == "GAPILL"),
+            "a gun the placement scan cannot reach does not bench the quota: {wants:?}"
+        );
+        // Two guns inside the reach (Chebyshev 12 and 14) settle the
+        // peace row — under the old yard-cluster census neither counted
+        // and the row queued past its cap.
+        sim.spawn_object_at_height("GAPILL", &ai_owner, 22, 10, 0, 0, &rules)
+            .expect("the first reach gun stands");
+        sim.spawn_object_at_height("GAPILL", &ai_owner, 24, 13, 0, 0, &rules)
+            .expect("the second reach gun stands");
+        let wants =
+            ai.defense_gun_wants(&sim, &rules, opening, &bases, 0, false, &["GAAIRC"], false);
+        assert!(
+            wants.iter().all(|&(name, _)| name != "GAPILL"),
+            "guns the placement reach counts settle the quota: {wants:?}"
         );
     }
 
