@@ -295,7 +295,9 @@ impl Simulation {
         // MCVs (stable ids 1..5 on that map) stand — present in the registry
         // or gone, with owner, on-map, alive and health — so the frame an
         // opening seed leaves the registry reads straight off the log.
-        if cursor.is_none() {
+        // `resumed_kind` is set only on a resumed visit, so its `None` here
+        // marks the frame's first entry through this rung.
+        if resumed_kind.is_none() {
             let frame = self.session.binary_frame();
             if frame > 0 && frame <= 40 {
                 let seeds: Vec<String> = (1u64..=5)
