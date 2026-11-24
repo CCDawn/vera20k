@@ -2000,6 +2000,24 @@ impl Simulation {
             Command::RevokeAssets { entity_ids } => {
                 self.apply_revoke_assets(command_owner, entity_ids)
             }
+            // VERA "base split" extensions: the envelope owner is the
+            // delegating (human) house; the receivers validate every id
+            // against it and route every transfer through the one native
+            // ChangeOwner owner (`change_owner_with_rules`).
+            Command::SplitBaseToAi { entity_ids } => self.apply_split_base_to_ai(
+                command_owner,
+                entity_ids,
+                rules,
+                overlay_registry,
+                frame_effects,
+            ),
+            Command::ReclaimBaseFromAi { ai_house } => self.apply_reclaim_base_from_ai(
+                command_owner,
+                ai_house,
+                rules,
+                overlay_registry,
+                frame_effects,
+            ),
             Command::ForceAttackCell {
                 attacker_id,
                 target_rx,
@@ -3317,6 +3335,184 @@ impl Simulation {
         }
     }
 
+    /// VERA "base split" admission: hand the named own structures and mobile
+    /// assets to the donor's per-donor AI house. Every id must exist, belong
+    /// to the delegating house and be a structure or a foot/air techno — one
+    /// foreign or despawned id silently drops the whole command, with no
+    /// mutation (deterministic rejection, never logged). The receiver house
+    /// `{donor}-AI1` is created on the donor's first split the way the
+    /// scenario seats a skirmish AI of the donor's country and side
+    /// (`scenario_bootstrap::populate_launch_houses`): 0 credits — its
+    /// income is the refineries it receives — command-driven with a neutral
+    /// [`crate::sim::driver::DriverPolicy`] (no economic treatment; the
+    /// driver plugin's ladder reads the tier from the policy), then allied
+    /// with the donor both ways and with every house the donor is allied
+    /// with, both ways, like the launch alliances. Each survivor changes
+    /// hands through the one native ChangeOwner owner
+    /// ([`Self::change_owner_with_rules`]; Building `0x00448260`, Techno
+    /// `0x007014A0`, Unit `0x007463A0`, Foot `0x004DBEFB`), whose Techno tail
+    /// already deselects the session's current house's object
+    /// (`0x007014B9..0x007014CF`). A transferred id leaves the donor's
+    /// delegation registry ([`crate::sim::delegation::DelegationRegistry::revoke`]).
+    fn apply_split_base_to_ai(
+        &mut self,
+        command_owner: &str,
+        entity_ids: &[u64],
+        rules: &RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        frame_effects: FrameEffects<'_>,
+    ) -> bool {
+        let Some(owner) = self.interner.get(command_owner) else {
+            return false;
+        };
+        if entity_ids.is_empty() {
+            return false;
+        }
+        // All-or-nothing admission before any mutation.
+        for id in entity_ids.iter().copied() {
+            let Some(entity) = self.substrate.entities.get(id) else {
+                return false;
+            };
+            if !command_owner.eq_ignore_ascii_case(self.interner.resolve(entity.owner())) {
+                return false;
+            }
+            match entity.category() {
+                EntityCategory::Structure
+                | EntityCategory::Unit
+                | EntityCategory::Infantry
+                | EntityCategory::Aircraft => {}
+            }
+        }
+        let donor = self.interner.resolve(owner).to_string();
+        // The donor's country and side, as the scenario seat builder copies
+        // them; an interner name without a registered HouseState (a corrupt
+        // envelope) is refused here, before any mutation — not indexed.
+        let (side_index, country) = match self.houses.get(&owner) {
+            Some(state) => (state.side_index(), state.country()),
+            None => return false,
+        };
+        let tech_level = self.session.game_options().tech_level;
+        // One AI house per donor: `{donor}-AI1`, derived from the canonical
+        // (first-seen) spelling so every peer derives the same name.
+        let ai_name = format!("{donor}-AI1");
+        let ai_id = self.interner.intern(&ai_name);
+        let created = !self.houses.contains_key(&ai_id);
+        if created {
+            let mut house = crate::sim::house_state::HouseState::new(
+                ai_id,
+                side_index,
+                country,
+                false,
+                0,
+                tech_level,
+            );
+            // The scenario seat's name and country reads, in launch order.
+            house.initialize_scenario_name(&ai_name);
+            let country_name = country.map(|id| self.interner.resolve(id));
+            house.resolve_multiplay_passive(rules, country_name);
+            house.project_country_mults(rules, &self.interner);
+            // Command-driven with the treatment-free policy: the native AI
+            // rungs stand down for the seat, and no credit/build-time
+            // treatment rides along — the tier stays the driver plugin's
+            // read of the policy.
+            house.make_command_driven(crate::sim::driver::DriverPolicy::neutral());
+            self.houses.register(house);
+            // `HouseClass::HouseClass` builds the whole Supers vector
+            // (0x004F620E..0x004F6290); every scenario seat runs this at
+            // registration, so the mid-game seat does too.
+            crate::sim::superweapon::construct_house_supers(self, rules, ai_id, false);
+        }
+        // `HouseClass::Make_Ally 0x004F9B70` per direction, unannounced like
+        // the launch alliances; both ways, so the read in either direction
+        // sees the alliance.
+        self.make_ally(owner, ai_id, rules, overlay_registry, frame_effects, false);
+        self.make_ally(ai_id, owner, rules, overlay_registry, frame_effects, false);
+        // The donor's allies become the AI house's allies too (both
+        // directions, like the fixed-alliance loop), so the split slice is
+        // not at war with the donor's teammates. `houses.keys()` iterates in
+        // name-id order, so the alliance writes stay deterministic.
+        let teammates: Vec<InternedId> = self
+            .houses
+            .keys()
+            .copied()
+            .filter(|&peer| {
+                peer != owner
+                    && peer != ai_id
+                    && self
+                        .house_alliances()
+                        .is_allied(&self.interner, owner, peer)
+            })
+            .collect();
+        for peer in teammates {
+            self.make_ally(ai_id, peer, rules, overlay_registry, frame_effects, false);
+            self.make_ally(peer, ai_id, rules, overlay_registry, frame_effects, false);
+        }
+        for id in entity_ids.iter().copied() {
+            self.change_owner_with_rules(id, ai_id, rules, overlay_registry, frame_effects);
+        }
+        // A transferred id must not stay in the donor's delegation groups.
+        self.delegation.revoke(owner, entity_ids);
+        log::info!(
+            "[SPLIT] house={donor} -> {ai_name} objects={} created={created}",
+            entity_ids.len()
+        );
+        true
+    }
+
+    /// VERA "base split" reclaim admission: only the donor whose name is the
+    /// `{X}` prefix of the named `{X}-AI1` house may call it. Every object
+    /// the AI house owns returns through the one native ChangeOwner owner
+    /// ([`Self::change_owner_with_rules`]), walked in the entity store's
+    /// sorted id order; the AI house itself stays registered, empty. A
+    /// non-donor caller, an unknown AI house, or a house that is not a
+    /// `{donor}-AI1` seat is silently refused.
+    fn apply_reclaim_base_from_ai(
+        &mut self,
+        command_owner: &str,
+        ai_house: &str,
+        rules: &RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        frame_effects: FrameEffects<'_>,
+    ) -> bool {
+        let Some(owner) = self.interner.get(command_owner) else {
+            return false;
+        };
+        let Some(ai_id) = self.interner.get(ai_house) else {
+            return false;
+        };
+        if !self.houses.contains_key(&ai_id) {
+            return false;
+        }
+        let donor = self.interner.resolve(owner).to_string();
+        if !self
+            .interner
+            .resolve(ai_id)
+            .eq_ignore_ascii_case(&format!("{donor}-AI1"))
+        {
+            return false;
+        }
+        // Sorted id order keeps the transfer deterministic across peers.
+        let ids: Vec<u64> = self
+            .substrate
+            .entities
+            .keys_sorted()
+            .into_iter()
+            .filter(|&id| {
+                self.substrate
+                    .entities
+                    .get(id)
+                    .is_some_and(|entity| entity.owner() == ai_id)
+            })
+            .collect();
+        let objects = ids.len();
+        let ai_name = self.interner.resolve(ai_id).to_string();
+        for id in ids {
+            self.change_owner_with_rules(id, owner, rules, overlay_registry, frame_effects);
+        }
+        log::info!("[SPLIT] house={ai_name} -> {donor} objects={objects}");
+        true
+    }
+
     /// VERA-only network admission, not a native receiver test: refuse an
     /// event whose acting object exists and belongs to another House.
     ///
@@ -3805,6 +4001,10 @@ impl Simulation {
 #[cfg(all(test, tests_sim_world_t_z))]
 #[path = "battle_opening_tests.rs"]
 mod battle_opening_tests;
+
+#[cfg(all(test, tests_sim_c_g))]
+#[path = "split_base_tests.rs"]
+mod split_base_tests;
 
 #[cfg(all(test, tests_sim_world_t_z))]
 mod tests {

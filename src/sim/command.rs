@@ -1714,6 +1714,23 @@ pub enum Command {
     /// ids leave every group of the envelope owner's registry. Appended to
     /// preserve existing serialized variant indices.
     RevokeAssets { entity_ids: Vec<u64> },
+    /// VERA "base split": hand the named own structures and mobile assets
+    /// to a per-donor allied AI house that then runs them on its own. The
+    /// receiver (`world_commands`) validates every id against the envelope
+    /// owner — one foreign or despawned id silently drops the whole command
+    /// — and transfers the survivors through the native ChangeOwner owner
+    /// (`Simulation::change_owner_with_rules`). The receiver house is
+    /// derived deterministically as `{donor}-AI1`: created on the donor's
+    /// first split (allied both ways, starting at 0 credits, command-driven
+    /// with a neutral [`crate::sim::driver::DriverPolicy`]), reused after.
+    /// Appended to preserve existing serialized variant indices.
+    SplitBaseToAi { entity_ids: Vec<u64> },
+    /// VERA "base split" reclaim: the donor whose name is the `{X}` prefix
+    /// of a registered `{X}-AI1` house takes every object that house owns
+    /// back through the native ChangeOwner owner. Any other caller is
+    /// silently refused. The AI house itself stays registered (empty).
+    /// Appended to preserve existing serialized variant indices.
+    ReclaimBaseFromAi { ai_house: String },
 }
 
 impl Command {
@@ -1740,7 +1757,9 @@ impl Command {
             // synchronized FIFO in issue order without native OutList
             // capacity.
             | Self::DelegateAssets { .. }
-            | Self::RevokeAssets { .. } => false,
+            | Self::RevokeAssets { .. }
+            | Self::SplitBaseToAi { .. }
+            | Self::ReclaimBaseFromAi { .. } => false,
             Self::PlanningRecord { .. }
             | Self::Move { .. }
             | Self::MoveToObject { .. }
