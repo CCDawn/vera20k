@@ -547,6 +547,50 @@ impl Simulation {
                 house.tracking().buildings(),
                 self.defense_map_form,
             );
+            // Diagnostic, remove once the survival-map opening is named: the
+            // base unit type NAMES beside the counts above, and what the
+            // house actually holds in the live registry, split by on-map
+            // against in-limbo — the gate counts only the on-map side — so
+            // a seed that never landed, one stuck in limbo and a book that
+            // miscounts a standing unit each read apart.
+            let base_unit_names: Vec<String> = rules
+                .general
+                .base_unit_types
+                .iter()
+                .map(|name| name.clone())
+                .collect();
+            let mut held: Vec<(InternedId, bool, bool, i32)> = Vec::new();
+            for entity in self.substrate.entities.values() {
+                if entity.owner() != owner {
+                    continue;
+                }
+                let on_map = !entity.in_limbo();
+                let alive = entity.lifecycle.object_alive();
+                match held.iter_mut().find(|(type_ref, map, live, _)| {
+                    *type_ref == entity.type_ref() && *map == on_map && *live == alive
+                }) {
+                    Some((_, _, _, count)) => *count += 1,
+                    None => held.push((entity.type_ref(), on_map, alive, 1)),
+                }
+            }
+            held.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+            let held: Vec<String> = held
+                .iter()
+                .take(16)
+                .map(|(type_ref, on_map, alive, count)| {
+                    format!(
+                        "{}:{}:{}x{}",
+                        self.interner.resolve(*type_ref),
+                        if *on_map { "onmap" } else { "limbo" },
+                        if *alive { "alive" } else { "dead" },
+                        count
+                    )
+                })
+                .collect();
+            log::info!(
+                "[OPENING] holds-nothing detail house={} base_unit_names={base_unit_names:?} held={held:?}",
+                self.interner.resolve(owner),
+            );
         }
         holds_nothing
     }

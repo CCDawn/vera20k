@@ -1695,7 +1695,7 @@ fn apply_resolved_skirmish_launch_session(
                     ) else {
                         continue;
                     };
-                    if place_starting_mcv(
+                    if let Some(stable_id) = place_starting_mcv(
                         sim,
                         mcv_type,
                         &slot.owner_name,
@@ -1705,9 +1705,20 @@ fn apply_resolved_skirmish_launch_session(
                         rules,
                         resolved_terrain,
                         overlay_registry,
-                    )
-                    .is_some()
-                    {
+                    ) {
+                        // Diagnostic, remove once the survival-map opening is
+                        // named: the seed's house, type, start cell and the
+                        // entity it became, so the defeat gate's held list
+                        // can answer where each seed went.
+                        log::info!(
+                            "[OPENING] seed MCV house={} type={} start=({},{}) waypoint={} sid={}",
+                            slot.owner_name,
+                            mcv_type,
+                            waypoint.rx,
+                            waypoint.ry,
+                            waypoint.index,
+                            stable_id,
+                        );
                         spawned_mcvs += 1;
                     } else {
                         log::warn!(

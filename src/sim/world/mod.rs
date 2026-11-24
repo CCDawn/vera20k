@@ -6756,6 +6756,19 @@ impl Simulation {
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: FrameEffects<'_>,
     ) {
+        // Diagnostic, remove once the survival-map opening is named: every
+        // owner change with both houses and the object's type, so a map's
+        // opening transfer (action 14) reads apart from a seed that never
+        // landed.
+        if let Some(entity) = self.substrate.entities.get(stable_id) {
+            log::info!(
+                "[OPENING] change owner sid={} type={} from={} to={}",
+                stable_id,
+                self.interner.resolve(entity.type_ref()),
+                self.interner.resolve(entity.owner()),
+                self.interner.resolve(new_owner),
+            );
+        }
         self.change_owner_impl(stable_id, new_owner, rules, registry, effects);
     }
 
