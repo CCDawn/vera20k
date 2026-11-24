@@ -586,21 +586,42 @@ mod tests {
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         sim.classify_map_triggers(rules);
 
-        // The human donor, its split-marked seat allied both ways, and a
-        // Brutal seat for contrast.
-        let seat =
-            |sim: &mut Simulation, name: &str, human: bool, tier: Option<SuperAiDifficulty>| {
-                let name = sim.intern(name);
-                let mut state = HouseState::new(name, 0, Some(country), human, 0, 10);
-                if let Some(tier) = tier {
-                    state.make_command_driven(tier);
-                }
-                sim.houses_mut_for_test().register(state);
-                name
-            };
-        seat(&mut sim, "Player", true, None);
-        let split = seat(&mut sim, "Player-AI1", false, Some(SuperAiDifficulty::Unlimited));
-        let rival = seat(&mut sim, "Computer1", false, Some(SuperAiDifficulty::Brutal));
+        // The human donor, its split-marked seat allied both ways, a Brutal
+        // rival for contrast, and a plain launch seat that plays at the same
+        // tier as the split WITHOUT the mark — the identity must read the
+        // mark, never the tier.
+        let seat = |sim: &mut Simulation,
+                    name: &str,
+                    human: bool,
+                    tier: Option<SuperAiDifficulty>,
+                    split: bool| {
+            let name = sim.intern(name);
+            let mut state = HouseState::new(name, 0, Some(country), human, 0, 10);
+            if let Some(tier) = tier {
+                state.make_command_driven(tier);
+            }
+            if split {
+                state.mark_split_seat();
+            }
+            sim.houses_mut_for_test().register(state);
+            name
+        };
+        seat(&mut sim, "Player", true, None, false);
+        let split = seat(
+            &mut sim,
+            "Player-AI1",
+            false,
+            Some(SuperAiDifficulty::Unlimited),
+            true,
+        );
+        let rival = seat(&mut sim, "Computer1", false, Some(SuperAiDifficulty::Brutal), false);
+        let same_tier_launch = seat(
+            &mut sim,
+            "Computer2",
+            false,
+            Some(SuperAiDifficulty::Unlimited),
+            false,
+        );
         for (asker, other) in [("Player", "Player-AI1"), ("Player-AI1", "Player")] {
             sim.house_alliances_mut_for_test()
                 .entry(asker.to_ascii_uppercase())
@@ -629,7 +650,20 @@ mod tests {
             Some(DefenseStance::IndependentZone),
             "an ordinary seat on the same world still adopts the persona"
         );
-        assert_eq!(players.len(), 2, "the human donor drives no driver");
+        // The same tier without the mark is an ordinary seat: it is NOT
+        // mistaken for a split slice, so the persona exclusion does not
+        // reach it.
+        let launch_ai = players
+            .iter()
+            .find(|ai| ai.house() == same_tier_launch)
+            .expect("the same-tier launch seat joins the roster");
+        assert_eq!(launch_ai.difficulty(), SuperAiDifficulty::Unlimited);
+        assert_eq!(
+            launch_ai.defense_stance(),
+            Some(DefenseStance::IndependentZone),
+            "the tier alone does not mark a split seat"
+        );
+        assert_eq!(players.len(), 3, "the human donor drives no driver");
     }
 }
 
@@ -731,7 +765,10 @@ fn rebuild_super_players_for(
             (
                 *house,
                 tier,
-                tier == crate::super_ai::SuperAiDifficulty::Unlimited,
+                // The split seat's identity is its own mark, not the tier:
+                // a launch seat may play at the same tier without being a
+                // split slice.
+                state.split_seat(),
             )
         })
         .collect();
@@ -820,12 +857,14 @@ pub(crate) fn maintain_super_players(
             .is_some_and(|state| !state.is_defeated())
     });
     // Seat what the roster gained. Only the split registers command-driven
-    // houses mid-match, and its seat carries the split mark (its tier
-    // policy reads `Unlimited`); a command-driven house without the mark
-    // is not a split seat and stays unseated here — the rebuild body owns
-    // its persona decision and has no install to run it from.
+    // houses mid-match, and its seat carries the `split_seat` mark — an
+    // identity apart from the tier, since a launch seat may play at the
+    // same tier. A command-driven house without the mark is not a split
+    // seat and stays unseated here — the rebuild body owns its persona
+    // decision and has no install to run it from.
     for (house, state) in simulation.houses().iter() {
         if !state.command_driven()
+            || !state.split_seat()
             || state.multiplay_passive()
             || state.is_human()
             || Some(*house) == wave_host
@@ -837,11 +876,8 @@ pub(crate) fn maintain_super_players(
             .super_tier_policy()
             .map(crate::super_ai::infer_tier)
             .unwrap_or(crate::super_ai::SuperAiDifficulty::Brutal);
-        if tier != crate::super_ai::SuperAiDifficulty::Unlimited {
-            continue;
-        }
         log::info!(
-            "[SPLIT] seat house={} tier=Unlimited battle-persona",
+            "[SPLIT] seat house={} tier={tier:?} battle-persona",
             simulation.resolve(*house)
         );
         super_players.push(crate::super_ai::SuperAi::new(*house, tier));

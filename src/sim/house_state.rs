@@ -673,6 +673,15 @@ pub struct HouseState {
     /// concern.
     #[serde(default)]
     super_tier: Option<crate::sim::driver::DriverPolicy>,
+    /// VERA base split: this house is a player's split-off base slice, the
+    /// `{donor}-AI1` seat the `SplitBaseToAi` command creates, run by the
+    /// Super AI on the donor's behalf. The mark is the seat's identity, kept
+    /// apart from [`Self::super_tier`] on purpose: the tier is a treatment
+    /// any launch seat may carry, while only the split seat is excluded from
+    /// the defense persona and seated mid-match. Fork-only, like the two
+    /// fields above, and defaulted so pre-split saves read `false`.
+    #[serde(default)]
+    split_seat: bool,
     /// The HouseType's `Cost*Mult=`, projected from the rules at creation.
     /// Like `multiplay_passive` it is the type's, so it is left out of the
     /// state hash.
@@ -1668,6 +1677,19 @@ impl HouseState {
             Some(policy) => Some(policy),
             None => None,
         }
+    }
+
+    /// Whether this house is a player's split-off base slice (see the
+    /// field's docs). Fork-only.
+    pub const fn split_seat(&self) -> bool {
+        self.split_seat
+    }
+
+    /// Mark the house as a split seat (VERA base split). Set once, by the
+    /// `SplitBaseToAi` command that creates the seat; a reclaim empties the
+    /// seat but leaves the mark, so a later split reuses it.
+    pub fn mark_split_seat(&mut self) {
+        self.split_seat = true;
     }
 
     pub const fn country_cost_mults(&self) -> CountryCostMults {
@@ -3070,6 +3092,7 @@ impl HouseState {
             multiplay_passive: false,
             command_driven: false,
             super_tier: None,
+            split_seat: false,
             country_cost_mults: CountryCostMults::default(),
             country_speed_mults: CountrySpeedMults::default(),
             is_defeated: false,

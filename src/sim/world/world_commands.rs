@@ -3423,9 +3423,9 @@ impl Simulation {
             // (`Unlimited` arm) is the one definition of the tier and a
             // plugin test pins the two agree field-for-field. The seat
             // assembly (`app::match_runtime::state`) reads this policy back
-            // through `infer_tier` as `Unlimited` — the split mark it
-            // refuses the defense persona on, so the slice plays the
-            // battle personality against the map's opponents.
+            // through `infer_tier` as the tier the split seat plays at. It is
+            // NOT what identifies the seat: a launch seat may carry the
+            // same tier, so the identity is the `split_seat` mark below.
             house.make_command_driven(crate::sim::driver::DriverPolicy {
                 native_hard_grant: true,
                 credit_drip: None,
@@ -3434,6 +3434,10 @@ impl Simulation {
                 )),
                 wallet_floor: Some(1_000_000),
             });
+            // The split seat's identity, apart from its tier: the seat
+            // assembly seats only marked houses mid-match and keeps them off
+            // the defense persona, whatever tier a launch seat carries.
+            house.mark_split_seat();
             // The policy's scale arm applied the way the launch kernel does
             // (`scenario_bootstrap::apply_super_ai_tier_to_house`, the one
             // owner of the tier opening): production reads the house field,
