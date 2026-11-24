@@ -290,6 +290,33 @@ impl Simulation {
             Some(cursor) => (cursor.index, cursor.generated, Some(cursor.kind)),
             None => (0, Vec::new(), None),
         };
+        // Diagnostic, remove once the survival-map opening is named: once
+        // per frame for the first frames of a match, where the five seeded
+        // MCVs (stable ids 1..5 on that map) stand — present in the registry
+        // or gone, with owner, on-map, alive and health — so the frame an
+        // opening seed leaves the registry reads straight off the log.
+        if cursor.is_none() {
+            let frame = self.session.binary_frame();
+            if frame > 0 && frame <= 40 {
+                let seeds: Vec<String> = (1u64..=5)
+                    .map(|sid| match self.substrate.entities.get(sid) {
+                        None => format!("{sid}:GONE"),
+                        Some(entity) => format!(
+                            "{}:{}:{}:{}:{}",
+                            sid,
+                            self.interner.resolve(entity.owner()),
+                            if entity.in_limbo() { "limbo" } else { "onmap" },
+                            if entity.lifecycle.object_alive() { "alive" } else { "dead" },
+                            entity.health.current(),
+                        ),
+                    })
+                    .collect();
+                let total = self.substrate.entities.len();
+                log::info!(
+                    "[OPENING] frame={frame} registry={total} seeds={seeds:?}",
+                );
+            }
+        }
         // 0x004F8E86..0x004F8EB7: not a campaign, past frame zero.
         let defeat_gate = defeat_pass
             && self.session.game_mode_nonzero()
