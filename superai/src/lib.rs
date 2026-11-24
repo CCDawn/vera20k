@@ -30577,6 +30577,35 @@ mod tests {
         }
     }
 
+    /// The base-split seat's policy (`world_commands::apply_split_base_to_ai`
+    /// builds it from core literals, since the engine core cannot name this
+    /// ladder) is this plugin's Unlimited tier exactly: it infers back as
+    /// `Unlimited` — the split mark the seat assembly's persona adoption
+    /// reads — and agrees field-for-field with `From<SuperAiDifficulty>`,
+    /// the one definition of the tier.
+    #[test]
+    fn the_core_built_split_policy_is_the_unlimited_tier() {
+        use vera20k_core::sim::driver::DriverPolicy;
+        use vera20k_core::util::native_x87::NativeF32Bits;
+
+        // The literals `src/sim/world/world_commands.rs` builds for the
+        // split seat: native hard grant, build time halved (0.5f32 =
+        // 0x3F00_0000) and the 1,000,000 wallet floor. A drift on either
+        // side fails the equality below.
+        let split_policy = DriverPolicy {
+            native_hard_grant: true,
+            credit_drip: None,
+            build_time_scale: Some(NativeF32Bits::from_bits(0x3F00_0000)),
+            wallet_floor: Some(1_000_000),
+        };
+        assert_eq!(1_000_000, UNLIMITED_WALLET_FLOOR);
+        assert_eq!(infer_tier(&split_policy), SuperAiDifficulty::Unlimited);
+        assert_eq!(
+            split_policy,
+            DriverPolicy::from(SuperAiDifficulty::Unlimited)
+        );
+    }
+
     // ---- The Lieutenant's pure decision pieces ----
     //
     // The Lieutenant's sim-facing pass needs the engine's delegation

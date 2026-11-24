@@ -3411,11 +3411,40 @@ impl Simulation {
             let country_name = country.map(|id| self.interner.resolve(id));
             house.resolve_multiplay_passive(rules, country_name);
             house.project_country_mults(rules, &self.interner);
-            // Command-driven with the treatment-free policy: the native AI
-            // rungs stand down for the seat, and no credit/build-time
-            // treatment rides along — the tier stays the driver plugin's
-            // read of the policy.
-            house.make_command_driven(crate::sim::driver::DriverPolicy::neutral());
+            // Command-driven with the fork's strongest tier treatment: the
+            // native AI rungs stand down for the seat, and the Unlimited
+            // tier rides along — native hard grant, build time halved
+            // (0.5f32 = 0x3F00_0000) and a 1,000,000 wallet floor topped up
+            // every tick — so the split slice never runs out of money
+            // (VERA base split: unlimited money + strongest tier, per
+            // `docs/superai.md`). The core cannot name the driver plugin's
+            // ladder, so the policy is built from these literals;
+            // superai's `impl From<SuperAiDifficulty> for DriverPolicy`
+            // (`Unlimited` arm) is the one definition of the tier and a
+            // plugin test pins the two agree field-for-field. The seat
+            // assembly (`app::match_runtime::state`) reads this policy back
+            // through `infer_tier` as `Unlimited` — the split mark it
+            // refuses the defense persona on, so the slice plays the
+            // battle personality against the map's opponents.
+            house.make_command_driven(crate::sim::driver::DriverPolicy {
+                native_hard_grant: true,
+                credit_drip: None,
+                build_time_scale: Some(crate::util::native_x87::NativeF32Bits::from_bits(
+                    0x3F00_0000,
+                )),
+                wallet_floor: Some(1_000_000),
+            });
+            // The policy's scale arm applied the way the launch kernel does
+            // (`scenario_bootstrap::apply_super_ai_tier_to_house`, the one
+            // owner of the tier opening): production reads the house field,
+            // not the policy, so the halved build time plays only through
+            // this write. The kernel's other arm — the native Hard opening
+            // grant — is launch-time seed money; this seat starts at 0
+            // credits on purpose and the wallet floor funds it from the
+            // first tick, so no grant rides along.
+            house.set_native_build_time_scale(crate::util::native_x87::NativeF32Bits::from_bits(
+                0x3F00_0000,
+            ));
             self.houses.register(house);
             // `HouseClass::HouseClass` builds the whole Supers vector
             // (0x004F620E..0x004F6290); every scenario seat runs this at

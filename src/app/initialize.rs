@@ -1078,6 +1078,7 @@ impl App {
                         startup: Default::default(),
                         sim_runtime: Default::default(),
                         super_players: Vec::new(),
+                        super_seat_wave_host: None,
                         input: crate::app::input::state::MatchInputState::new(hotkey_bindings),
                         match_presentation:
                             crate::app::presentation::state::MatchPresentationState {

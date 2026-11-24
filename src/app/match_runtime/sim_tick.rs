@@ -1991,6 +1991,19 @@ fn advance_one_simulation_frame(
     // lane only, like every other command source. The orders are drawn while
     // the world is still home, so the threaded job merges them after its own
     // take instead of touching main-thread state on the worker.
+    // Base-split seat maintenance, Ordinary lane only and while the world
+    // is still home, like every other driver decision: a `SplitBaseToAi`
+    // the sim applied on an earlier tick registered its `{donor}-AI1`
+    // house without a driver, and a reclaim empties the seat the defeat
+    // gate then judges — seat the gain, drop the dead
+    // (`state::maintain_super_players`).
+    if tick_lane == TickLane::Ordinary {
+        crate::app::match_runtime::state::maintain_super_players(
+            &mut state.match_state.super_players,
+            state.match_state.super_seat_wave_host,
+            sim,
+        );
+    }
     let mut super_orders = Vec::new();
     if tick_lane == TickLane::Ordinary && !state.match_state.super_players.is_empty() {
         let tick = u32::try_from(rt.simulation.session().tick()).unwrap_or(u32::MAX);

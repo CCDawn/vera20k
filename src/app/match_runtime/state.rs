@@ -102,6 +102,13 @@ pub(crate) struct MatchState {
     /// every runtime install (fresh launch and saved-game restore) from the
     /// houses' own state, so no driver ever outlives its match.
     pub(crate) super_players: Vec<crate::super_ai::SuperAi>,
+    /// The wave-host crown the current `super_players` assembly ran under
+    /// (`docs/defense-ai.md`), kept beside the roster so the per-tick seat
+    /// maintenance ([`Self::maintain_super_players`]) leaves the stand-down
+    /// seat unseated without re-walking the trigger instances. Refreshed by
+    /// every `rebuild_super_players`; a crown is an install-time verdict and
+    /// cannot change mid-match.
+    pub(crate) super_seat_wave_host: Option<crate::sim::intern::InternedId>,
     /// Config-sourced fork-only switch (`[gameplay] defense_ai`, default
     /// off): rebuild_super_players seats the houses it drives that face no
     /// other command-driven AI in the defense persona (`docs/defense-ai.md`).
@@ -138,11 +145,11 @@ impl MatchState {
         let defense_ai = self.defense_ai_enabled;
         let commander_mode = self.commander_mode_enabled;
         let stance = self.lieutenant.as_ref().map(crate::super_ai::Lieutenant::stance);
-        let (super_players, lieutenant) = self
+        let (super_players, wave_host, lieutenant) = self
             .sim_runtime
             .home_runtime_mut()
             .map(|rt| {
-                let super_players =
+                let (super_players, wave_host) =
                     rebuild_super_players_for(&mut rt.simulation, &rt.resources.rules, defense_ai);
                 let lieutenant = if commander_mode {
                     let simulation = &rt.simulation;
@@ -158,10 +165,11 @@ impl MatchState {
                 } else {
                     None
                 };
-                (super_players, lieutenant)
+                (super_players, wave_host, lieutenant)
             })
             .unwrap_or_default();
         self.super_players = super_players;
+        self.super_seat_wave_host = wave_host;
         self.lieutenant = lieutenant;
     }
     /// Shared ScenarioPause684060 audio hold, independent of menu/debug pause.
@@ -491,12 +499,12 @@ mod tests {
         house(&mut sim, "Computer2", false);
         let rules = crate::sim::runtime::SimResources::empty().rules;
         // Switch off: the battle persona stays, rivals or not.
-        let players = rebuild_super_players_for(&mut sim, &rules, false);
+        let (players, _) = rebuild_super_players_for(&mut sim, &rules, false);
         assert_eq!(players.len(), 2);
         assert!(players.iter().all(|ai| ai.defense_stance().is_none()));
         // Switch on: each AI faces a rival command-driven AI, so neither
         // seats.
-        let players = rebuild_super_players_for(&mut sim, &rules, true);
+        let (players, _) = rebuild_super_players_for(&mut sim, &rules, true);
         assert!(players.iter().all(|ai| ai.defense_stance().is_none()));
         // Allied teammates are not opponents: both seat.
         for (asker, other) in [("Computer1", "Computer2"), ("Computer2", "Computer1")] {
@@ -505,7 +513,7 @@ mod tests {
                 .or_default()
                 .insert(other.to_ascii_uppercase());
         }
-        let players = rebuild_super_players_for(&mut sim, &rules, true);
+        let (players, _) = rebuild_super_players_for(&mut sim, &rules, true);
         assert_eq!(
             players
                 .iter()
@@ -519,13 +527,109 @@ mod tests {
         let mut sim = Simulation::with_seed(2);
         let ai = house(&mut sim, "Computer1", false);
         house(&mut sim, "Player", true);
-        let players = rebuild_super_players_for(&mut sim, &rules, true);
+        let (players, _) = rebuild_super_players_for(&mut sim, &rules, true);
         assert_eq!(players.len(), 1);
         assert_eq!(players[0].house(), ai);
         assert_eq!(
             players[0].defense_stance(),
             Some(DefenseStance::IndependentZone)
         );
+    }
+
+    /// The base-split seat (`docs/superai.md`): a command-driven house
+    /// carrying the split mark — its tier policy reads Unlimited — seats at
+    /// Unlimited and never adopts the defense persona, even with the switch
+    /// on on a defense-classified world; the Brutal seat beside it still
+    /// adopts the persona, so the exclusion is the mark's, not the
+    /// world's.
+    #[test]
+    fn a_split_marked_house_seats_unlimited_and_keeps_the_battle_persona() {
+        use crate::map::map_file::MapFile;
+        use crate::rules::ini_parser::IniFile;
+        use crate::rules::ruleset::RuleSet;
+        use crate::rules::team_ai_ini::TeamAiIniRegistry;
+        use crate::sim::house_state::HouseState;
+        use crate::super_ai::{DefenseStance, SuperAiDifficulty};
+
+        let rules = RuleSet::empty_for_test();
+        // A defense-classified world through the production ingress the
+        // loader takes (`trigger_runtime_defense_map_tests`' wave fixture):
+        // one armed selector-owned wave team whose `<Player @ G>` owner
+        // resolves to an unseated slot's house, which reads the defense
+        // form and crowns no host.
+        let mut sim = Simulation::with_seed(1);
+        let country = sim.intern("Americans");
+        let ghost = sim.intern("Ghost");
+        sim.houses_mut_for_test()
+            .register(HouseState::new(ghost, 0, Some(country), false, 0, 10));
+        sim.session_mut_for_test()
+            .start_slot_houses_mut_for_test()
+            .insert(6, ghost);
+        let teams = IniFile::from_str(
+            "[TeamTypes]\n0=WAVETEAM_G\n\
+             [WAVETEAM_G]\nHouse=<Player @ G>\nScript=S\nTaskForce=F\nMax=-1\n\
+             [ScriptTypes]\n0=S\n[S]\n0=5,0\n[TaskForces]\n0=F\n",
+        );
+        let registry = TeamAiIniRegistry::from_sources(&IniFile::empty(), &teams, false);
+        let map = MapFile::from_bytes(
+            b"[Map]\nTheater=TEMPERATE\nSize=0,0,2,1\nLocalSize=0,0,2,1\n\
+             [IsoMapPack5]\n1=DwALABwBAAIA/////wAAABEAAA==\n\
+             [Basic]\nNewINIFormat=4\n\
+             [Triggers]\nWAVE0=<none>,<none>,Waves,0,1,1,1,0\n\
+             [Events]\nWAVE0=1,8,0,0\n\
+             [Tags]\nTAG0=2,Waves,WAVE0\n\
+             [Actions]\nWAVE0=1,4,1,WAVETEAM_G,0,0,0,0,A\n",
+        )
+        .unwrap();
+        sim.initialize_trigger_definitions(&map, &registry, None, None, None);
+        let diagnostics = sim.install_team_ai_registry(&registry, rules);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        sim.classify_map_triggers(rules);
+
+        // The human donor, its split-marked seat allied both ways, and a
+        // Brutal seat for contrast.
+        let seat =
+            |sim: &mut Simulation, name: &str, human: bool, tier: Option<SuperAiDifficulty>| {
+                let name = sim.intern(name);
+                let mut state = HouseState::new(name, 0, Some(country), human, 0, 10);
+                if let Some(tier) = tier {
+                    state.make_command_driven(tier);
+                }
+                sim.houses_mut_for_test().register(state);
+                name
+            };
+        seat(&mut sim, "Player", true, None);
+        let split = seat(&mut sim, "Player-AI1", false, Some(SuperAiDifficulty::Unlimited));
+        let rival = seat(&mut sim, "Computer1", false, Some(SuperAiDifficulty::Brutal));
+        for (asker, other) in [("Player", "Player-AI1"), ("Player-AI1", "Player")] {
+            sim.house_alliances_mut_for_test()
+                .entry(asker.to_ascii_uppercase())
+                .or_default()
+                .insert(other.to_ascii_uppercase());
+        }
+
+        let (players, wave_host) = rebuild_super_players_for(&mut sim, rules, true);
+        assert_eq!(wave_host, None, "the unseated ghost crowns no host");
+        let split_ai = players
+            .iter()
+            .find(|ai| ai.house() == split)
+            .expect("the split seat joins the roster");
+        assert_eq!(split_ai.difficulty(), SuperAiDifficulty::Unlimited);
+        assert!(
+            split_ai.defense_stance().is_none(),
+            "the split slice plays the battle persona on the classified world"
+        );
+        let rival_ai = players
+            .iter()
+            .find(|ai| ai.house() == rival)
+            .expect("the Brutal seat joins the roster");
+        assert_eq!(rival_ai.difficulty(), SuperAiDifficulty::Brutal);
+        assert_eq!(
+            rival_ai.defense_stance(),
+            Some(DefenseStance::IndependentZone),
+            "an ordinary seat on the same world still adopts the persona"
+        );
+        assert_eq!(players.len(), 2, "the human donor drives no driver");
     }
 }
 
@@ -541,12 +645,17 @@ pub(crate) fn scenario_local_owner(simulation: &crate::sim::world::Simulation) -
 
 /// The Super-AI driver assembly [`MatchState::rebuild_super_players`]
 /// delegates to, split from the MatchState owner so a test can seat it on a
-/// bare Simulation.
+/// bare Simulation. Returns the roster and the classification's wave-host
+/// crown, which the caller keeps beside the roster for
+/// [`maintain_super_players`].
 fn rebuild_super_players_for(
     simulation: &mut crate::sim::world::Simulation,
     rules: &crate::rules::ruleset::RuleSet,
     defense_ai: bool,
-) -> Vec<crate::super_ai::SuperAi> {
+) -> (
+    Vec<crate::super_ai::SuperAi>,
+    Option<crate::sim::intern::InternedId>,
+) {
     // The driven-seat roster the classification read takes: every human seat
     // plus every command-driven AI seat the map leaves in play — a
     // multiplay-passive house is excluded, the persona seating's own filter
@@ -584,10 +693,16 @@ fn rebuild_super_players_for(
     }
     // Each house carries its launch driver policy; saves from before the
     // mark fall back to the build-scale heuristic (a scale marks Super, a
-    // scale-less command-driven house is Brutal).
+    // scale-less command-driven house is Brutal). The roster entry also
+    // carries the base-split mark (`docs/superai.md`): the split seat is
+    // launched with the Unlimited tier treatment (`world_commands`'s
+    // `apply_split_base_to_ai`), so the tier read identifies it — a split
+    // seat is the player's own base slice fighting the map's opponents and
+    // always plays the battle personality, whatever the map reads.
     let command_driven: Vec<(
         crate::sim::intern::InternedId,
         crate::super_ai::SuperAiDifficulty,
+        bool,
     )> = simulation
         .houses()
         .iter()
@@ -605,16 +720,18 @@ fn rebuild_super_players_for(
                 && !state.is_human()
         })
         .map(|(house, state)| {
+            let tier = state
+                .super_tier_policy()
+                .map(crate::super_ai::infer_tier)
+                .unwrap_or(if state.native_build_time_scale().is_some() {
+                    crate::super_ai::SuperAiDifficulty::Super
+                } else {
+                    crate::super_ai::SuperAiDifficulty::Brutal
+                });
             (
                 *house,
-                state
-                    .super_tier_policy()
-                    .map(crate::super_ai::infer_tier)
-                    .unwrap_or(if state.native_build_time_scale().is_some() {
-                        crate::super_ai::SuperAiDifficulty::Super
-                    } else {
-                        crate::super_ai::SuperAiDifficulty::Brutal
-                    }),
+                tier,
+                tier == crate::super_ai::SuperAiDifficulty::Unlimited,
             )
         })
         .collect();
@@ -635,10 +752,10 @@ fn rebuild_super_players_for(
     } else {
         crate::super_ai::DefenseStance::IndependentZone
     };
-    command_driven
+    let seats = command_driven
         .iter()
         .copied()
-        .map(|(house, tier)| {
+        .map(|(house, tier, split_seat)| {
             let mut ai = crate::super_ai::SuperAi::new(house, tier);
             // Fork-only: with the config switch on, a house whose enemies
             // hold no other command-driven AI is pressed by map waves rather
@@ -646,7 +763,7 @@ fn rebuild_super_players_for(
             // both-direction ally read super_ai's own is_enemy makes
             // (in-game diplomacy can be one-way); candidates above are
             // already neither human nor MultiplayPassive.
-            let faces_command_ai = command_driven.iter().copied().any(|(other, _)| {
+            let faces_command_ai = command_driven.iter().copied().any(|(other, _, _)| {
                 other != house
                     && !crate::map::houses::is_allied_with(
                         alliances,
@@ -661,11 +778,72 @@ fn rebuild_super_players_for(
             });
             // A classified defense map seats its houses whatever the
             // enemy test reads (allied AI co-defenders face each other on
-            // it), at the stance chosen above.
-            if defense_ai && (defense_map || !faces_command_ai) {
+            // it), at the stance chosen above. The split mark opts out: the
+            // base-split slice is the player's own base fighting the map's
+            // opponents, so it plays the battle personality even on a
+            // defense-classified world.
+            if defense_ai && !split_seat && (defense_map || !faces_command_ai) {
                 ai.enable_defense_personality(stance);
             }
             ai
         })
-        .collect()
+        .collect();
+    (seats, wave_host)
+}
+
+/// The per-Ordinary-tick seat maintenance (`docs/superai.md` base split):
+/// the roster is assembled only on an install or restore, but a base split
+/// (`Command::SplitBaseToAi`) registers its `{donor}-AI1` house afterwards,
+/// so this seats exactly what the roster gained — and drops drivers whose
+/// house no longer qualifies. A full rebuild here would reset every enemy
+/// driver's accumulated staging (each `SuperAi::new` is fresh), so a
+/// missing house seats alone at its own tier mark, and the seat is the
+/// battle-persona construction the rebuild body builds — `SuperAi::new`
+/// and nothing else — because the body's persona adoption refuses the
+/// split mark.
+pub(crate) fn maintain_super_players(
+    super_players: &mut Vec<crate::super_ai::SuperAi>,
+    wave_host: Option<crate::sim::intern::InternedId>,
+    simulation: &crate::sim::world::Simulation,
+) {
+    // Drop first: a house the defeat gate has judged (`is_defeated`) must
+    // not keep a driver issuing orders for it. The reclaimed split seat is
+    // the mid-match case: emptied, it holds nothing by
+    // `house_defeat::house_holds_nothing` and is defeated on the next
+    // house rung (tick > 0). The roster filter's other reads cannot flip
+    // mid-match — `multiplay_passive` and `is_human` have no native write
+    // after construction, and the crown read is install-time.
+    super_players.retain(|ai| {
+        simulation
+            .houses()
+            .get(&ai.house())
+            .is_some_and(|state| !state.is_defeated())
+    });
+    // Seat what the roster gained. Only the split registers command-driven
+    // houses mid-match, and its seat carries the split mark (its tier
+    // policy reads `Unlimited`); a command-driven house without the mark
+    // is not a split seat and stays unseated here — the rebuild body owns
+    // its persona decision and has no install to run it from.
+    for (house, state) in simulation.houses().iter() {
+        if !state.command_driven()
+            || state.multiplay_passive()
+            || state.is_human()
+            || Some(*house) == wave_host
+            || super_players.iter().any(|ai| ai.house() == *house)
+        {
+            continue;
+        }
+        let tier = state
+            .super_tier_policy()
+            .map(crate::super_ai::infer_tier)
+            .unwrap_or(crate::super_ai::SuperAiDifficulty::Brutal);
+        if tier != crate::super_ai::SuperAiDifficulty::Unlimited {
+            continue;
+        }
+        log::info!(
+            "[SPLIT] seat house={} tier=Unlimited battle-persona",
+            simulation.resolve(*house)
+        );
+        super_players.push(crate::super_ai::SuperAi::new(*house, tier));
+    }
 }
