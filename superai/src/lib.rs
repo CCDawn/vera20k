@@ -27716,7 +27716,8 @@ mod tests {
             true,
         );
         sim.initialize_trigger_definitions(&map, &teams, None, None, None);
-        sim.install_team_ai_registry(&teams, &rules).unwrap();
+        let diagnostics = sim.install_team_ai_registry(&teams, &rules);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
         sim.initialize_trigger_definitions(&map, &teams, None, None, None);
         sim.session_mut_for_test().install_waypoints(&map.waypoints);
         sim.classify_map_triggers(&rules);

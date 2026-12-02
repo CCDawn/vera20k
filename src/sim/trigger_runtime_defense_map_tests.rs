@@ -95,9 +95,7 @@ fn armed_waves_sim_with_team_houses(
     let map = MapFile::from_bytes(map_ini.as_bytes()).unwrap();
     let rules = RuleSet::empty_for_test();
     sim.initialize_trigger_definitions(&map, &registry, None, None, None);
-    let diagnostics = sim
-        .install_team_ai_registry(&registry, rules)
-        .expect("scenario team AI installs");
+    let diagnostics = sim.install_team_ai_registry(&registry, rules);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     sim.classify_map_triggers(rules);
     sim

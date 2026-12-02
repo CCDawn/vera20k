@@ -141,7 +141,8 @@ fn teamtype_definition_reads_waypoint_and_composition() {
         &format!("{WAVE_BODY}[Waypoints]\n0=16014\n"),
     );
     let teams = TeamAiIniRegistry::from_sources(&IniFile::from_str(""), &map.ini, true);
-    sim.install_team_ai_registry(&teams, &rules).unwrap();
+    let diagnostics = sim.install_team_ai_registry(&teams, &rules);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
     sim.session.install_waypoints(&map.waypoints);
     let tt = sim.interner().get("TT").unwrap();
     let definition = sim

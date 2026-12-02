@@ -1408,9 +1408,7 @@ fn wave_gate_sim() -> (Simulation, Vec<InternedId>) {
     .unwrap();
     let rules = rules(0);
     sim.initialize_trigger_definitions(&map, &registry, None, None, None);
-    let diagnostics = sim
-        .install_team_ai_registry(&registry, &rules)
-        .expect("scenario team AI installs");
+    let diagnostics = sim.install_team_ai_registry(&registry, &rules);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     sim.classify_map_triggers(&rules);
     sim.houses
