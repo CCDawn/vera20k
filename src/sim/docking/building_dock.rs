@@ -101,6 +101,17 @@ pub fn foundation_exit_list(foundation: &crate::rules::foundation::Foundation) -
         .collect()
 }
 
+/// The building's Location cell the foundation offsets are relative to.
+/// Virtual+1B8 samples Location, not the building's approach coordinate.
+/// Shared origin owner of the exit preflight below and the fork's
+/// wall-reachability read ([`wall_keeps_building_reachable`]).
+fn building_origin_cell(building: &crate::sim::game_entity::GameEntity) -> (i16, i16) {
+    use crate::util::lepton::lepton_to_cell_packed;
+
+    let [x, y] = crate::sim::movement::ground_pose::position_world_xy(&building.position);
+    (lepton_to_cell_packed(x), lepton_to_cell_packed(y))
+}
+
 /// Building459CA0: any in-Size exit-list cell with no ground-list object
 /// and admitted by Cell4834A0(Foot,0,0,-1,Normal,-1,1). This is the
 /// reinforcement receiver's preflight, not the mover-specific dock query.
@@ -115,7 +126,6 @@ pub(crate) fn building_has_clear_foundation_exit(
         CellPassabilityArgs, CellPassabilityMap, check_cell_passability, native_cell_ref,
     };
     use crate::sim::movement::locomotor::MovementLayer;
-    use crate::util::lepton::lepton_to_cell_packed;
 
     let Some(building) = sim.substrate.entities.get(building_id) else {
         return false;
@@ -126,9 +136,7 @@ pub(crate) fn building_has_clear_foundation_exit(
     let Some(terrain) = sim.resolved_terrain.as_ref() else {
         return false;
     };
-    // Virtual+1B8 samples Location, not the building's approach coordinate.
-    let [x, y] = crate::sim::movement::ground_pose::position_world_xy(&building.position);
-    let origin = (lepton_to_cell_packed(x), lepton_to_cell_packed(y));
+    let origin = building_origin_cell(building);
     let cells = NativeCellQuery::canonical(terrain);
     let map = CellPassabilityMap {
         native_cells: Some(&cells),
@@ -169,6 +177,161 @@ pub(crate) fn building_has_clear_foundation_exit(
             )
             .admits()
         })
+}
+
+/// Public read for the fork's driver plugin (crate `vera20k-superai`): does
+/// the standing building `building_id` still own a passable foundation exit
+/// cell under the CURRENT world (walls included)? A visibility wrapper over
+/// [`building_has_clear_foundation_exit`]: the Cell4834A0 land half reads the
+/// live OverlayGrid, so a `Wall=` overlay on an exit cell refuses it for the
+/// Foot/Normal mover the preflight probes. `false` for an unknown id, a world
+/// without terrain, or a fully refused exit list.
+pub fn building_keeps_a_passable_exit(sim: &Simulation, building_id: u64, rules: &RuleSet) -> bool {
+    building_has_clear_foundation_exit(sim, building_id, rules)
+}
+
+/// How many distinct cells the outward flood of
+/// [`wall_keeps_building_reachable`] must visit before the building counts as
+/// opening onto real ground — and, the same number doubling as the flood's
+/// memory bound, the most cells its queue can ever hold.
+///
+/// A wall limb rings the building it serves, so the pocket inside a closed
+/// 1-cell ring around an `n`x`n` foundation holds `(n + 2) * (n + 2) - n * n
+/// = 4n + 4` free cells — 20 for a 4x4 superweapon, 28 even for a 6x6
+/// construction yard — and a pocket shared with neighbouring walled
+/// buildings stays in the same order: a 3x3 foundation's ring holds 16 free
+/// cells, and two of them plus the alley between stay far under a hundred.
+/// 96 is above every such pocket, so a queue that drains under it proves the
+/// building sealed, while open ground crosses the threshold within a few
+/// expansion rings of the exit cells.
+const OPEN_GROUND_CELLS: usize = 96;
+
+/// Would placing the pending wall cells `wall_cells` cut `building_id` off
+/// from the open ground? Flood-fills the ground-walkable path grid OUT from
+/// the building's exit cells (every cell of `foundation_exit_list` that is in
+/// bounds, plus a refinery's dock pad), treating every cell of `wall_cells`
+/// as blocked in addition to what the grid already holds, and answers
+/// `Some(true)` as soon as the flood has visited `OPEN_GROUND_CELLS` distinct
+/// cells — the building still opens onto real ground — and `Some(false)` when
+/// the queue drains first: the whole reachable pocket is smaller than that,
+/// so the building is sealed or nearly so. `None` only for a world with no
+/// path grid, an unknown `building_id`, or an entity without an object type
+/// (the caller keeps its own order). An empty `wall_cells` is legal and just
+/// answers whether the building is reachable under the grid as it stands.
+///
+/// Why an area threshold instead of a target cell: a caller can only guess
+/// one cell beyond the ring, and a guessed cell fails both ways. Past a
+/// cliff, water or a neighbouring building no path ever reaches that side's
+/// cell, so every wall of the whole base edge would be refused instead of
+/// leaving a gap; and a guess landing in an inside pocket (say a one-cell
+/// alley between two buildings) reads reachable although the door leads
+/// nowhere. The area verdict expresses "still connected to open ground"
+/// directly. The count is distinct visited cells, not path length.
+///
+/// Refinements the flood reads into the verdict:
+/// - an in-bounds exit cell the grid already refuses (a wall or a structure
+///   stands there) is no cell a ground mover can occupy and does not seed the
+///   flood; a pending `wall_cells` entry on an exit cell removes it the same
+///   way. When no exit cell (or refinery pad) survives, the building is
+///   already cut off and this is `Some(false)`;
+/// - a `Refinery=` building also needs its native dock pad among the seeds —
+///   the MOVE_HERE cell NW+(3,1) of `0x0043CA80..0x0043CA8D`
+///   (`add dx,3; inc ax`, `radio::receive::DOCK_PAD_OFFSET`, the stock
+///   refinery pad): the foundation's omitted `(2, 1)` hole stays
+///   structure-blocked in the grid, and the pad is where the harvester stands
+///   to unload;
+/// - the grid is the canonical projection as of the last navigation publish
+///   (each frame's OVERLAYS finalize), so walls placed earlier in the same
+///   tick are not in it yet: the caller passes every cell the pending
+///   placement may add — the placed cell plus the autofill run it would close
+///   ([`crate::sim::production::wall_placement::wall_autofill_preview`]) — in
+///   `wall_cells`.
+///
+/// Read-only. Lives beside the exit preflight because it reuses its origin
+/// cell and exit-list mapping.
+pub fn wall_keeps_building_reachable(
+    sim: &Simulation,
+    rules: &RuleSet,
+    building_id: u64,
+    wall_cells: &[(u16, u16)],
+) -> Option<bool> {
+    use std::collections::{HashSet, VecDeque};
+
+    let grid = sim.path_grid()?;
+    let building = sim.substrate.entities.get(building_id)?;
+    let object = sim.entity_object_type(building, rules)?;
+    let origin = building_origin_cell(building);
+    let absolute = |(dx, dy): (i32, i32)| -> (u16, u16) {
+        (
+            origin.0.wrapping_add(dx as i16) as u16,
+            origin.1.wrapping_add(dy as i16) as u16,
+        )
+    };
+    let blocked: HashSet<(u16, u16)> = wall_cells.iter().copied().collect();
+
+    // A cell the grid already refuses holds a wall or a structure, and a
+    // pending wall is as good as placed; no ground mover can stand in either,
+    // so neither seeds the flood.
+    let mut seeds: Vec<(u16, u16)> = foundation_exit_list(&object.foundation)
+        .into_iter()
+        .map(absolute)
+        .filter(|&cell| grid.is_walkable(cell.0, cell.1) && !blocked.contains(&cell))
+        .collect();
+    if object.refinery {
+        let pad = absolute((
+            crate::sim::radio::receive::DOCK_PAD_OFFSET[0],
+            crate::sim::radio::receive::DOCK_PAD_OFFSET[1],
+        ));
+        if grid.is_walkable(pad.0, pad.1) && !blocked.contains(&pad) {
+            seeds.push(pad);
+        }
+    }
+    seeds.sort_unstable();
+    seeds.dedup();
+    if seeds.is_empty() {
+        // No in-bounds exit cell (or refinery pad) survives the walls: the
+        // building has no passable exit left to keep reachable.
+        return Some(false);
+    }
+
+    let (width, height) = (usize::from(grid.width()), usize::from(grid.height()));
+    let mut visited = vec![0u8; width * height];
+    let mut queue = VecDeque::new();
+    for cell in seeds {
+        visited[usize::from(cell.1) * width + usize::from(cell.0)] = 1;
+        queue.push_back(cell);
+    }
+    let mut visited_count = queue.len();
+    if visited_count >= OPEN_GROUND_CELLS {
+        return Some(true);
+    }
+
+    while let Some((x, y)) = queue.pop_front() {
+        for neighbour in [
+            (x.wrapping_add(1), y),
+            (x.wrapping_sub(1), y),
+            (x, y.wrapping_add(1)),
+            (x, y.wrapping_sub(1)),
+        ] {
+            let (nx, ny) = (usize::from(neighbour.0), usize::from(neighbour.1));
+            if nx >= width
+                || ny >= height
+                || visited[ny * width + nx] != 0
+                || blocked.contains(&neighbour)
+                || !grid.is_walkable(neighbour.0, neighbour.1)
+            {
+                continue;
+            }
+            visited[ny * width + nx] = 1;
+            visited_count += 1;
+            if visited_count >= OPEN_GROUND_CELLS {
+                return Some(true);
+            }
+            queue.push_back(neighbour);
+        }
+    }
+    // The whole reachable pocket drained under the threshold: sealed.
+    Some(false)
 }
 
 ///Read an actual retained pair, including sentinel/padding. Factory Unload
@@ -1890,6 +2053,149 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Flat 32x32 ground, a 1x1 GAPILE at (14,14) and a GAWALL overlay
+    /// registry, for the fork's wall-reachability reads.
+    fn wall_reach_fixture() -> (
+        Simulation,
+        RuleSet,
+        crate::rules::overlay_types::OverlayTypeRegistry,
+    ) {
+        let rules = RuleSet::from_ini_with_fixed_art_for_test(
+            &IniFile::from_str("[BuildingTypes]\n1=GAPILE\n[GAPILE]\nStrength=500\n"),
+            &IniFile::from_str("[GAPILE]\nFoundation=1x1\n"),
+        )
+        .expect("wall reach rules");
+        let mut sim = Simulation::new();
+        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+        spawn_exit_query_building(&mut sim, &rules, DEPOT, "GAPILE", 14, 14);
+        let registry = crate::rules::overlay_types::OverlayTypeRegistry::from_ini(
+            &IniFile::from_str("[OverlayTypes]\n0=GAWALL\n[GAWALL]\nWall=yes\n"),
+            None,
+        );
+        (sim, rules, registry)
+    }
+
+    /// Wall the 1x1 building's eight neighbour cells, all but `skip`.
+    fn seal_ring_walls(
+        sim: &mut Simulation,
+        rules: &RuleSet,
+        registry: &crate::rules::overlay_types::OverlayTypeRegistry,
+        wall: u8,
+        skip: &[(u16, u16)],
+    ) {
+        let (cx, cy) = (14u16, 14u16);
+        for cell in [
+            (cx - 1, cy - 1),
+            (cx, cy - 1),
+            (cx + 1, cy - 1),
+            (cx - 1, cy),
+            (cx + 1, cy),
+            (cx - 1, cy + 1),
+            (cx, cy + 1),
+            (cx + 1, cy + 1),
+        ] {
+            if !skip.contains(&cell) {
+                sim.place_overlay_for_test(cell, wall, 0, registry);
+            }
+        }
+        // The frame finalize's navigation publish, which a mid-tick placement
+        // waits for.
+        assert!(sim.rebuild_dynamic_navigation(rules));
+    }
+
+    /// A lone building stays reachable from open ground past a wall that
+    /// encloses nothing: the flood crosses the open-ground threshold well
+    /// inside the 32x32 arena.
+    #[test]
+    fn a_wall_that_encloses_nothing_keeps_the_exits_reachable() {
+        let (mut sim, rules, registry) = wall_reach_fixture();
+        let wall = registry.id_for_name("GAWALL").unwrap();
+        sim.place_overlay_for_test((14, 17), wall, 0, &registry);
+        assert!(sim.rebuild_dynamic_navigation(&rules));
+        assert!(building_keeps_a_passable_exit(&sim, DEPOT, &rules));
+        assert_eq!(
+            wall_keeps_building_reachable(&sim, &rules, DEPOT, &[(16, 16)]),
+            Some(true)
+        );
+    }
+
+    /// Eight sealed neighbours are already a trap: any further wall cell
+    /// keeps it cut off, and the public exit read refuses too.
+    #[test]
+    fn a_fully_sealed_ring_is_already_cut_off() {
+        let (mut sim, rules, registry) = wall_reach_fixture();
+        let wall = registry.id_for_name("GAWALL").unwrap();
+        seal_ring_walls(&mut sim, &rules, &registry, wall, &[]);
+        assert!(!building_keeps_a_passable_exit(&sim, DEPOT, &rules));
+        assert_eq!(
+            wall_keeps_building_reachable(&sim, &rules, DEPOT, &[(13, 16)]),
+            Some(false)
+        );
+    }
+
+    /// One open ring cell keeps the building connected (the empty-slice read
+    /// too); completing the seal on exactly that cell cuts it off.
+    #[test]
+    fn one_open_ring_cell_is_the_trap_completing_wall() {
+        let (mut sim, rules, registry) = wall_reach_fixture();
+        let wall = registry.id_for_name("GAWALL").unwrap();
+        seal_ring_walls(&mut sim, &rules, &registry, wall, &[(15, 14)]);
+        assert_eq!(
+            wall_keeps_building_reachable(&sim, &rules, DEPOT, &[]),
+            Some(true)
+        );
+        assert_eq!(
+            wall_keeps_building_reachable(&sim, &rules, DEPOT, &[(15, 14)]),
+            Some(false)
+        );
+    }
+
+    /// A pending autofill run only seals the ring when it covers EVERY open
+    /// ring cell: two adjacent open cells survive a one-cell run but fall to
+    /// the full two-cell run.
+    #[test]
+    fn a_pending_run_seals_only_when_it_covers_every_open_cell() {
+        let (mut sim, rules, registry) = wall_reach_fixture();
+        let wall = registry.id_for_name("GAWALL").unwrap();
+        seal_ring_walls(&mut sim, &rules, &registry, wall, &[(14, 15), (15, 15)]);
+        assert_eq!(
+            wall_keeps_building_reachable(&sim, &rules, DEPOT, &[(14, 15)]),
+            Some(true)
+        );
+        assert_eq!(
+            wall_keeps_building_reachable(&sim, &rules, DEPOT, &[(14, 15), (15, 15)]),
+            Some(false)
+        );
+    }
+
+    /// The threshold's boundary: one open cell in a 7x7 ring still lets the
+    /// flood spread into the arena and cross `OPEN_GROUND_CELLS`, while
+    /// pending that one cell confines the flood to the 24-cell pocket, which
+    /// drains under the threshold.
+    #[test]
+    fn a_big_ring_with_one_open_cell_opens_onto_real_ground() {
+        let (mut sim, rules, registry) = wall_reach_fixture();
+        let wall = registry.id_for_name("GAWALL").unwrap();
+        let open = (17, 14);
+        for x in 11..=17u16 {
+            for y in 11..=17u16 {
+                let cell = (x, y);
+                if (x == 11 || x == 17 || y == 11 || y == 17) && cell != open {
+                    sim.place_overlay_for_test(cell, wall, 0, &registry);
+                }
+            }
+        }
+        assert!(sim.rebuild_dynamic_navigation(&rules));
+        assert_eq!(
+            wall_keeps_building_reachable(&sim, &rules, DEPOT, &[]),
+            Some(true)
+        );
+        assert_eq!(
+            wall_keeps_building_reachable(&sim, &rules, DEPOT, &[open]),
+            Some(false)
+        );
     }
 
     /// Original geometry corpus reaches these selections with a held E1 and

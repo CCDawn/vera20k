@@ -26,7 +26,10 @@ mod production_sell;
 mod production_spawn;
 mod production_tech;
 mod production_types;
-mod wall_placement;
+// `pub` for the fork's driver plugin's wall-run pre-check read
+// (`wall_placement::wall_autofill_preview`); everything else in the module
+// stays `pub(crate)`/`pub(super)`.
+pub mod wall_placement;
 
 // Re-export everything so external code can still use `production::X`.
 pub use self::factory::{

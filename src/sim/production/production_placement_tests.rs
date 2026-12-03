@@ -2603,6 +2603,54 @@ fn gsi_04_07_regular_wall_autofill_rejects_out_of_range_and_foreign_endpoints() 
     );
 }
 
+/// `wall_autofill_preview` reads the same cardinal gap the placement scan
+/// fills: the two clear cells between two same-owner pieces three cells
+/// apart, and nothing without an opposite piece.
+#[test]
+fn wall_autofill_preview_reads_the_run_between_same_owner_pieces() {
+    let (rules, registry) = gsi_04_07_wall_placement_contract();
+    let overlay_id = registry.id_for_name("GAWALL").expect("wall overlay");
+    let wall_type = rules.object("GAWALL").expect("wall rules");
+
+    let mut sim = placement_sim();
+    sim.overlay_grid = Some(OverlayGrid::new(64, 64));
+    let owner = sim.interner.intern("Americans");
+    let grid = sim.overlay_grid.as_mut().expect("overlay grid");
+    grid.place_owned_wall(20, 10, overlay_id, 0x20, owner);
+    grid.place_owned_wall(23, 10, overlay_id, 0x20, owner);
+    assert_eq!(
+        super::wall_placement::wall_autofill_preview(
+            &sim,
+            &rules,
+            &registry,
+            wall_type,
+            (20, 10),
+            owner,
+        ),
+        vec![(21, 10), (22, 10)]
+    );
+
+    let mut lone = placement_sim();
+    lone.overlay_grid = Some(OverlayGrid::new(64, 64));
+    let owner = lone.interner.intern("Americans");
+    lone.overlay_grid
+        .as_mut()
+        .expect("overlay grid")
+        .place_owned_wall(20, 10, overlay_id, 0x20, owner);
+    assert!(
+        super::wall_placement::wall_autofill_preview(
+            &lone,
+            &rules,
+            &registry,
+            wall_type,
+            (20, 10),
+            owner,
+        )
+        .is_empty(),
+        "without an opposite piece no direction closes a run"
+    );
+}
+
 #[test]
 fn gsi_04_07_wall_placement_resolves_art_tooverlay_not_building_id() {
     let (rules, registry) = gsi_04_07_wall_placement_contract();

@@ -124,6 +124,34 @@ pub(super) fn autofill_cells(
     cells
 }
 
+/// The cells a wall piece of `object_type` placed by `owner` on `origin`
+/// would add through `MapClass @ 0x00588750`'s cardinal autofill, read
+/// against the world as it stands (same scan `autofill_walls` runs after the
+/// piece lands, minus the piece itself). Public read for the fork's driver
+/// plugin, which must pre-check the whole run before committing a piece.
+pub fn wall_autofill_preview(
+    sim: &Simulation,
+    rules: &RuleSet,
+    registry: &OverlayTypeRegistry,
+    object_type: &ObjectType,
+    origin: (u16, u16),
+    owner: InternedId,
+) -> Vec<(u16, u16)> {
+    let Some(overlay_id) = linked_overlay_id(object_type, registry) else {
+        return Vec::new();
+    };
+    autofill_cells(
+        sim,
+        rules,
+        registry,
+        object_type,
+        origin,
+        owner,
+        overlay_id,
+        None,
+    )
+}
+
 /// `MapClass588750`: after successful origin Unlimbo, construct every filler
 /// nearest-to-click in cardinal order and call its ordinary Building Unlimbo.
 /// Both HousePlace4FB29A and BuildingExit445408 reach this same scan.
