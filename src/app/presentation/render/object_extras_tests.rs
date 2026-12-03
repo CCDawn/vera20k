@@ -18,6 +18,7 @@ fn rank_only(parent: u64, index: u32, insignia: Option<&str>) -> ObjectExtrasRun
         digital_text: Vec::new(),
         digital_shapes: Vec::new(),
         talk_bubble: None,
+        delegated: 0..0,
     }
 }
 

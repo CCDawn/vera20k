@@ -246,7 +246,12 @@ fn run_crate_e2e(
     ticks: u64,
 ) -> Result<String, String> {
     const PROBE_TYPE: &str = "E1";
-    let registry = scenario.runtime.resources.overlay_registry.clone();
+    let registry = scenario
+        .runtime
+        .resources
+        .rules
+        .overlay_registry()
+        .clone();
 
     // The probe: a plain human house at war with everyone, so a multiplayer
     // pickup is admissible for it (passive houses refuse).
@@ -486,7 +491,12 @@ fn main() -> Result<(), String> {
                 failures: 0,
                 effects: 0,
             };
-            let registry = scenario.runtime.resources.overlay_registry.clone();
+            let registry = scenario
+                .runtime
+                .resources
+                .rules
+                .overlay_registry()
+                .clone();
             for _ in 0..args.ticks {
                 scenario.tick();
                 let tick = scenario.sim().session().tick();

@@ -1242,7 +1242,7 @@ fn delegation_payload_keeps_owned_armed_assets_whatever_the_toggle_reads() {
         .expect("russian tank");
     assert_eq!(
         crate::app::input::dispatch::delegatable_owned_ids(&sim, rules, owner, &[russian_tank]),
-        []
+        Vec::<u64>::new()
     );
 }
 
@@ -1259,7 +1259,7 @@ fn manual_order_reclaim_reads_delegated_actors_only() {
     let (mut sim, grinder, tank, gi) = scene(rules, "Americans");
     assert_eq!(
         super::reclaim_delegated_actors(&sim, &[tank, gi]),
-        [],
+        Vec::<u64>::new(),
         "nothing delegated yet"
     );
     assert!(sim.apply_command(

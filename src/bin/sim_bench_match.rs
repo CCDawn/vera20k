@@ -1507,7 +1507,7 @@ mod scale_target_tests {
             &retail,
             &map,
             0x5EED0001,
-            session(&map, 0),
+            session(&map, 0, None),
         )
         .expect("load retail map");
         assert_eq!(

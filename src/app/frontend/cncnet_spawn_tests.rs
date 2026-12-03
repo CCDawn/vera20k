@@ -1127,7 +1127,7 @@ fn a_resume_names_the_agreed_timing_of_every_player() {
 /// exactly the stock launch: `super_tier: None`.
 #[test]
 fn super_tiers_set_the_super_ai_policy_of_active_ai_slots() {
-    let SpawnGame::Skirmish(session) = SpawnRequest::parse(SKIRMISH).unwrap() else {
+    let SpawnGame::Skirmish(session) = SpawnRequest::parse(SKIRMISH).unwrap().game else {
         panic!("expected skirmish")
     };
     assert_eq!(session.opponents[0].super_tier, None);
@@ -1138,7 +1138,7 @@ fn super_tiers_set_the_super_ai_policy_of_active_ai_slots() {
         "[SuperTiers]\nMulti2=Unlimited\nMulti3=Brutal\n[HouseHandicaps]",
         1,
     );
-    let SpawnGame::Skirmish(session) = SpawnRequest::parse(&tiers).unwrap() else {
+    let SpawnGame::Skirmish(session) = SpawnRequest::parse(&tiers).unwrap().game else {
         panic!("expected skirmish")
     };
     assert_eq!(

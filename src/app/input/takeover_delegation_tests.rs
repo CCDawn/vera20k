@@ -232,7 +232,7 @@ fn logic_select_frames_commit_the_ledger_and_delegate_nothing() {
 /// — and the toggle off admits nothing.
 #[test]
 fn p0_admission_delegates_completed_units_and_merges_into_the_newest_group() {
-    let (sim, rules, owner) = fixture();
+    let (mut sim, rules, owner) = fixture();
 
     // The toggle off: a completed batch delegates nothing.
     assert_eq!(
