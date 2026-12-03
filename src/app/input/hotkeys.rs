@@ -26,11 +26,13 @@ const VK_DELETE: u16 = 0x2e;
 /// Line F, Formation Lock O, Ferry J,
 /// Rotate Primary I, Takeover (DelegateToAi) Ctrl+G, the intent-targeting
 /// click (DelegateIntent) Alt+G, the lieutenant stance cycle Ctrl+H, the
-/// revoke-all (RevokeAllDelegations) Ctrl+Shift+G and the explicit
-/// delegate-selection (DelegateSelection) Alt+Shift+G.
+/// revoke-all (RevokeAllDelegations) Ctrl+Shift+G, the explicit
+/// delegate-selection (DelegateSelection) Alt+Shift+G, split base to AI
+/// (SplitBaseToAi) Alt+Shift+B and reclaim split base (ReclaimBaseFromAi)
+/// Ctrl+Shift+B.
 /// Retail `KEYBOARDMD.INI` binds none of these keys but F, which is its
 /// Follow; [`HotkeyBindings::move_follow_off_formation_key`] moves that.
-const VERA_DEFAULT_KEYS: [(HotkeyCommand, u16); 17] = [
+const VERA_DEFAULT_KEYS: [(HotkeyCommand, u16); 19] = [
     (HotkeyCommand::PerformanceStats, CTRL_BIT | ALT_BIT | 0x46),
     (HotkeyCommand::ThreadStats, CTRL_BIT | ALT_BIT | 0x47),
     (HotkeyCommand::LockCursor, CTRL_BIT | ALT_BIT | 0x4c),
@@ -48,6 +50,8 @@ const VERA_DEFAULT_KEYS: [(HotkeyCommand, u16); 17] = [
     (HotkeyCommand::CycleLieutenantStance, CTRL_BIT | 0x48),
     (HotkeyCommand::RevokeAllDelegations, SHIFT_BIT | CTRL_BIT | 0x47),
     (HotkeyCommand::DelegateSelection, ALT_BIT | SHIFT_BIT | 0x47),
+    (HotkeyCommand::SplitBaseToAi, ALT_BIT | SHIFT_BIT | 0x42),
+    (HotkeyCommand::ReclaimBaseFromAi, SHIFT_BIT | CTRL_BIT | 0x42),
 ];
 /// F: Formation Line's default key and retail Follow's.
 const FORMATION_LINE_KEY: u16 = 0x46;
@@ -180,6 +184,15 @@ pub(crate) enum HotkeyCommand {
     /// (`input::dispatch`). In the `vera20k` keyboard category with the
     /// Alt+Shift+G default.
     DelegateSelection,
+    /// VERA commander mode: hand the current selection (buildings and/or units)
+    /// to an independent allied AI house (`{donor}-AI1`) with its own build
+    /// queue (`input::dispatch`). In the `vera20k` keyboard category with the
+    /// Alt+Shift+B default.
+    SplitBaseToAi,
+    /// VERA commander mode: reclaim every object owned by the local donor's
+    /// split AI house back to the player (`input::dispatch`). In the `vera20k`
+    /// keyboard category with the Ctrl+Shift+B default.
+    ReclaimBaseFromAi,
     /// VeraX: load the selection into nearby transports. Registered in the
     /// `vera20k` keyboard category with the Ctrl+D default.
     AutoLoad,
@@ -1510,6 +1523,142 @@ mod tests {
                 .first_key(HotkeyCommand::DelegateSelection),
             Some(ALT_BIT | SHIFT_BIT | 0x47)
         );
+    }
+
+    #[test]
+    fn split_base_to_ai_registers_its_category_and_alt_shift_b_default() {
+        let catalog = catalog::registered_commands();
+        let row = catalog
+            .iter()
+            .find(|row| row.ini_name == "SplitBaseToAi")
+            .expect("SplitBaseToAi is registered");
+        assert_eq!(row.command, HotkeyCommand::SplitBaseToAi);
+        assert_eq!(row.category_key, catalog::VERA_CATEGORY_KEY);
+        assert_eq!(row.name_key, "VERA:SplitBaseToAi");
+        assert_eq!(
+            command_from_name("SplitBaseToAi"),
+            Some(HotkeyCommand::SplitBaseToAi)
+        );
+
+        let bindings = HotkeyBindings::from_ini_bytes(None);
+        assert_eq!(
+            bindings.first_key(HotkeyCommand::SplitBaseToAi),
+            Some(ALT_BIT | SHIFT_BIT | 0x42)
+        );
+        assert_eq!(
+            bindings.resolve(&character("b"), KeyLocation::Standard, modifiers(true, false, true)),
+            Some(HotkeyCommand::SplitBaseToAi)
+        );
+        // Bare B stays unbound beside the new chord.
+        assert_eq!(
+            bindings.resolve(
+                &character("b"),
+                KeyLocation::Standard,
+                modifiers(false, false, false)
+            ),
+            None
+        );
+
+        // A saved remap survives, and a saved owner of Alt+Shift+B wins over
+        // the default.
+        let remapped = HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nSplitBaseToAi=88\n"));
+        assert_eq!(remapped.first_key(HotkeyCommand::SplitBaseToAi), Some(88));
+        let occupied = HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nStopObject=1346\n"));
+        assert_eq!(
+            occupied.command_at(ALT_BIT | SHIFT_BIT | 0x42),
+            Some(HotkeyCommand::StopObject)
+        );
+        assert_eq!(occupied.first_key(HotkeyCommand::SplitBaseToAi), None);
+
+        // A deliberate unbind writes SplitBaseToAi=0 and keeps the default
+        // away through the next reload; Cancel/Reset restores it when no
+        // explicit zero is on disk.
+        let mut cleared = HotkeyBindings::from_ini_bytes(None);
+        cleared.assign(HotkeyCommand::SplitBaseToAi, 0).unwrap();
+        assert_eq!(cleared.first_key(HotkeyCommand::SplitBaseToAi), None);
+        let saved = cleared.to_ini_string();
+        assert!(saved.ends_with("SplitBaseToAi=0\n"), "{saved}");
+        let reloaded = HotkeyBindings::reload_from_ini_bytes(Some(saved.as_bytes()));
+        assert_eq!(reloaded.first_key(HotkeyCommand::SplitBaseToAi), None);
+        assert_eq!(
+            HotkeyBindings::reload_from_ini_bytes(None).first_key(HotkeyCommand::SplitBaseToAi),
+            Some(ALT_BIT | SHIFT_BIT | 0x42)
+        );
+    }
+
+    #[test]
+    fn reclaim_base_from_ai_registers_its_category_and_ctrl_shift_b_default() {
+        let catalog = catalog::registered_commands();
+        let row = catalog
+            .iter()
+            .find(|row| row.ini_name == "ReclaimBaseFromAi")
+            .expect("ReclaimBaseFromAi is registered");
+        assert_eq!(row.command, HotkeyCommand::ReclaimBaseFromAi);
+        assert_eq!(row.category_key, catalog::VERA_CATEGORY_KEY);
+        assert_eq!(row.name_key, "VERA:ReclaimBaseFromAi");
+        assert_eq!(
+            command_from_name("ReclaimBaseFromAi"),
+            Some(HotkeyCommand::ReclaimBaseFromAi)
+        );
+
+        let bindings = HotkeyBindings::from_ini_bytes(None);
+        assert_eq!(
+            bindings.first_key(HotkeyCommand::ReclaimBaseFromAi),
+            Some(SHIFT_BIT | CTRL_BIT | 0x42)
+        );
+        assert_eq!(
+            bindings.resolve(&character("b"), KeyLocation::Standard, modifiers(true, true, false)),
+            Some(HotkeyCommand::ReclaimBaseFromAi)
+        );
+        // Bare B stays unbound beside the new chord.
+        assert_eq!(
+            bindings.resolve(
+                &character("b"),
+                KeyLocation::Standard,
+                modifiers(false, false, false)
+            ),
+            None
+        );
+
+        // A saved remap survives, and a saved owner of Ctrl+Shift+B wins over
+        // the default.
+        let remapped = HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nReclaimBaseFromAi=88\n"));
+        assert_eq!(remapped.first_key(HotkeyCommand::ReclaimBaseFromAi), Some(88));
+        let occupied = HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nStopObject=834\n"));
+        assert_eq!(
+            occupied.command_at(SHIFT_BIT | CTRL_BIT | 0x42),
+            Some(HotkeyCommand::StopObject)
+        );
+        assert_eq!(occupied.first_key(HotkeyCommand::ReclaimBaseFromAi), None);
+
+        // A deliberate unbind writes ReclaimBaseFromAi=0 and keeps the
+        // default away through the next reload; Cancel/Reset restores it
+        // when no explicit zero is on disk.
+        let mut cleared = HotkeyBindings::from_ini_bytes(None);
+        cleared.assign(HotkeyCommand::ReclaimBaseFromAi, 0).unwrap();
+        assert_eq!(cleared.first_key(HotkeyCommand::ReclaimBaseFromAi), None);
+        let saved = cleared.to_ini_string();
+        assert!(saved.ends_with("ReclaimBaseFromAi=0\n"), "{saved}");
+        let reloaded = HotkeyBindings::reload_from_ini_bytes(Some(saved.as_bytes()));
+        assert_eq!(reloaded.first_key(HotkeyCommand::ReclaimBaseFromAi), None);
+        assert_eq!(
+            HotkeyBindings::reload_from_ini_bytes(None)
+                .first_key(HotkeyCommand::ReclaimBaseFromAi),
+            Some(SHIFT_BIT | CTRL_BIT | 0x42)
+        );
+    }
+
+    /// No two VERA default keys share a chord; a collision would silently
+    /// steal the earlier row's binding.
+    #[test]
+    fn vera_default_keys_have_no_duplicate_chords() {
+        let mut seen = std::collections::HashSet::new();
+        for (command, key) in VERA_DEFAULT_KEYS {
+            assert!(
+                seen.insert(key),
+                "duplicate default key {key:#06x} for {command:?}"
+            );
+        }
     }
 
     /// Formation Line takes F from a profile that still has retail's Follow

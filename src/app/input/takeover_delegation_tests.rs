@@ -16,8 +16,8 @@
 //! ledger commits.
 
 use super::{
-    production_admission_payload, reconcile_selection_order_for_sim, revoke_all_payload,
-    takeover_delegate_payload,
+    production_admission_payload, reclaim_split_base_payload, reconcile_selection_order_for_sim,
+    revoke_all_payload, split_base_payload, takeover_delegate_payload,
 };
 use crate::app::input::commands::schedule_command_in_sim;
 use crate::app::input::state::MatchInputState;
@@ -309,6 +309,134 @@ fn revoke_all_payload_is_the_union_of_the_live_groups() {
         revoke_all_payload(&sim, owner),
         Some(Command::RevokeAssets {
             entity_ids: vec![1, 2, 3],
+        })
+    );
+}
+
+/// Base-split payload admission: every entity category owned by the local
+/// house qualifies — including unarmed structures that `takeover_delegate_payload`
+/// excludes — while foreign or missing ids are dropped, duplicates collapse in
+/// first-seen order, and an empty or foreign-only selection returns `None`.
+#[test]
+fn split_base_payload_includes_unarmed_structures_filters_foreign_and_dedups() {
+    let (mut sim, _rules, owner) = fixture();
+    let power_type = sim.intern("POWER");
+    let mut structure = GameEntity::new_at_frame_zero_for_test(
+        10,
+        0,
+        0,
+        0,
+        0,
+        owner,
+        Health::new(500),
+        power_type,
+        EntityCategory::Structure,
+        0,
+        5,
+        false,
+    );
+    structure.lifecycle.set_object_alive_for_test(true);
+    structure.lifecycle.set_in_limbo_for_test(false);
+    sim.entities_mut_for_test().insert(structure);
+
+    let enemy = sim.intern("enemy");
+    let unit_type = sim.intern("UNIT");
+    let mut foreign = GameEntity::new_at_frame_zero_for_test(
+        20,
+        0,
+        0,
+        0,
+        0,
+        enemy,
+        Health::new(100),
+        unit_type,
+        EntityCategory::Unit,
+        0,
+        5,
+        false,
+    );
+    foreign.lifecycle.set_object_alive_for_test(true);
+    foreign.lifecycle.set_in_limbo_for_test(false);
+    sim.entities_mut_for_test().insert(foreign);
+
+    assert_eq!(
+        split_base_payload(&sim, owner, &[10, 1, 10, 20, 999, 1, 2]),
+        Some(Command::SplitBaseToAi {
+            entity_ids: vec![10, 1, 2],
+        })
+    );
+    assert_eq!(split_base_payload(&sim, owner, &[]), None);
+    assert_eq!(split_base_payload(&sim, owner, &[20, 999]), None);
+}
+
+/// Reclaim-base payload tracks both `{donor}-AI1` registration and asset
+/// ownership: `None` before any split, `Some(ReclaimBaseFromAi { ai_house })`
+/// while the split seat owns transferred entities, and `None` again once
+/// reclaimed (even though the empty seat stays registered).
+#[test]
+fn reclaim_split_base_payload_tracks_split_house_presence_and_objects() {
+    let (mut sim, rules, owner) = fixture();
+    assert_eq!(reclaim_split_base_payload(&sim, owner), None);
+
+    let split_cmd =
+        split_base_payload(&sim, owner, &[1, 2]).expect("local units qualify for base split");
+    assert!(sim.apply_command("local", &split_cmd, Some(&rules)));
+
+    let reclaim_cmd = reclaim_split_base_payload(&sim, owner);
+    assert_eq!(
+        reclaim_cmd,
+        Some(Command::ReclaimBaseFromAi {
+            ai_house: "local-AI1".to_owned(),
+        })
+    );
+
+    assert!(sim.apply_command(
+        "local",
+        &reclaim_cmd.expect("reclaim payload present while split seat owns units"),
+        Some(&rules),
+    ));
+    assert_eq!(reclaim_split_base_payload(&sim, owner), None);
+}
+
+/// Reclaim-base donor isolation: another house's live `{other}-AI1` split seat
+/// never unlocks a reclaim payload for the local house.
+#[test]
+fn reclaim_split_base_payload_ignores_other_houses_split_seat() {
+    let (mut sim, rules, owner) = fixture();
+    let other = sim.intern("other");
+    sim.houses_mut_for_test()
+        .register(HouseState::new(other, 0, None, true, 0, 10));
+    let type_ref = sim.intern("UNIT");
+    let mut other_unit = GameEntity::new_at_frame_zero_for_test(
+        10,
+        0,
+        0,
+        0,
+        0,
+        other,
+        Health::new(100),
+        type_ref,
+        EntityCategory::Unit,
+        0,
+        5,
+        false,
+    );
+    other_unit.lifecycle.set_object_alive_for_test(true);
+    other_unit.lifecycle.set_in_limbo_for_test(false);
+    sim.entities_mut_for_test().insert(other_unit);
+
+    assert!(sim.apply_command(
+        "other",
+        &Command::SplitBaseToAi {
+            entity_ids: vec![10],
+        },
+        Some(&rules),
+    ));
+    assert_eq!(reclaim_split_base_payload(&sim, owner), None);
+    assert_eq!(
+        reclaim_split_base_payload(&sim, other),
+        Some(Command::ReclaimBaseFromAi {
+            ai_house: "other-AI1".to_owned(),
         })
     );
 }

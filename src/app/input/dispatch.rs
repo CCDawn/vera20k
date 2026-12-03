@@ -2356,6 +2356,13 @@ fn dispatch_retail_hotkey(state: &mut AppState, command: HotkeyCommand) {
         // lieutenant in one explicit command. A selection itself never
         // delegates — only this command hands a group over.
         HotkeyCommand::DelegateSelection => delegate_selection(state),
+        // VERA commander mode: split the current committed selection (units
+        // and structures alike, including unarmed buildings) into the local
+        // house's allied `{donor}-AI1` seat.
+        HotkeyCommand::SplitBaseToAi => split_selection_to_ai(state),
+        // VERA commander mode: reclaim every asset owned by the local house's
+        // `{donor}-AI1` split seat back to the local house.
+        HotkeyCommand::ReclaimBaseFromAi => reclaim_split_base(state),
     }
 }
 
@@ -2775,6 +2782,132 @@ pub(crate) fn revoke_all_payload(
         .flat_map(|(_, members, _)| members.iter().copied())
         .collect();
     (!entity_ids.is_empty()).then(|| Command::RevokeAssets { entity_ids })
+}
+
+/// VERA commander mode: split the current committed selection into the local
+/// house's allied `{donor}-AI1` seat (`SplitBaseToAi`). Reads the committed
+/// selection ledger (falling back to the raw order while a commit settles),
+/// builds the deduplicated owned-entity payload through [`split_base_payload`],
+/// and enqueues one `Command::SplitBaseToAi`. No-op without
+/// `[gameplay] commander_mode`, an empty selection, or no owned live entities.
+fn split_selection_to_ai(state: &mut AppState) {
+    if !state.match_state.commander_mode_enabled {
+        return;
+    }
+    let selected: Vec<u64> = state
+        .match_state
+        .input
+        .selection_committed
+        .as_ref()
+        .map(|committed| committed.order.clone())
+        .unwrap_or_else(|| state.match_state.input.selection_order.clone());
+    if selected.is_empty() {
+        return;
+    }
+    let Some(owner_name) = preferred_local_owner(state) else {
+        return;
+    };
+    let Some(runtime) = state.match_state.sim_runtime.runtime() else {
+        return;
+    };
+    let Some(owner) = runtime.simulation.interner().get(&owner_name) else {
+        return;
+    };
+    let Some(payload) = split_base_payload(&runtime.simulation, owner, &selected) else {
+        return;
+    };
+    if !super::commands::selection_input_has_capacity(state, 1) {
+        return;
+    }
+    let Some(runtime) = state.match_state.sim_runtime.write_sim(SimWrite::Command) else {
+        return;
+    };
+    crate::app::input::commands::schedule_command_in_sim(
+        &mut runtime.simulation,
+        &owner_name,
+        payload,
+    );
+}
+
+/// The one `SplitBaseToAi` payload a base split enqueues: every deduplicated
+/// live entity in `selected` owned by `owner`, preserving first-seen order
+/// across all entity categories (including unarmed structures such as a
+/// Construction Yard, Power Plant, or Refinery). `None` when nothing in
+/// `selected` qualifies. Split from the scheduler so a test reads the same
+/// decision the enqueue makes.
+pub(crate) fn split_base_payload(
+    sim: &crate::sim::world::Simulation,
+    owner: InternedId,
+    selected: &[u64],
+) -> Option<Command> {
+    let mut seen = HashSet::with_capacity(selected.len());
+    let entity_ids: Vec<u64> = selected
+        .iter()
+        .copied()
+        .filter(|&id| {
+            seen.insert(id)
+                && sim
+                    .entities()
+                    .get(id)
+                    .is_some_and(|entity| entity.owner() == owner)
+        })
+        .collect();
+    (!entity_ids.is_empty()).then(|| Command::SplitBaseToAi { entity_ids })
+}
+
+/// VERA commander mode: reclaim every asset owned by the local house's
+/// `{donor}-AI1` split seat back to the local house (`ReclaimBaseFromAi`).
+/// No-op without `[gameplay] commander_mode`, when the split seat does not
+/// exist, or when it currently owns no entities.
+fn reclaim_split_base(state: &mut AppState) {
+    if !state.match_state.commander_mode_enabled {
+        return;
+    }
+    let Some(owner_name) = preferred_local_owner(state) else {
+        return;
+    };
+    let Some(runtime) = state.match_state.sim_runtime.runtime() else {
+        return;
+    };
+    let Some(owner) = runtime.simulation.interner().get(&owner_name) else {
+        return;
+    };
+    let Some(payload) = reclaim_split_base_payload(&runtime.simulation, owner) else {
+        return;
+    };
+    if !super::commands::selection_input_has_capacity(state, 1) {
+        return;
+    }
+    let Some(runtime) = state.match_state.sim_runtime.write_sim(SimWrite::Command) else {
+        return;
+    };
+    crate::app::input::commands::schedule_command_in_sim(
+        &mut runtime.simulation,
+        &owner_name,
+        payload,
+    );
+}
+
+/// The one `ReclaimBaseFromAi` payload a base reclaim enqueues: names the
+/// local donor's canonical `{donor}-AI1` seat (`world_commands.rs`) only when
+/// that house is registered and currently owns at least one entity. Returns
+/// `None` before any split or once everything has already been reclaimed so
+/// the hotkey is a clean no-op without spending a command slot.
+pub(crate) fn reclaim_split_base_payload(
+    sim: &crate::sim::world::Simulation,
+    owner: InternedId,
+) -> Option<Command> {
+    let donor = sim.interner().resolve(owner);
+    let ai_house = format!("{donor}-AI1");
+    let ai_id = sim.interner().get(&ai_house)?;
+    if !sim.houses().contains_key(&ai_id) {
+        return None;
+    }
+    let has_assets = sim
+        .entities()
+        .values()
+        .any(|entity| entity.owner() == ai_id);
+    has_assets.then(|| Command::ReclaimBaseFromAi { ai_house })
 }
 
 /// The Performance Stats boxes follow the panel the keys showed or hid.
