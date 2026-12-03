@@ -1212,7 +1212,9 @@ const DEFENSE_FODDER_WARTIME_NUM: usize = 1;
 const DEFENSE_FODDER_WARTIME_DEN: usize = 3;
 
 /// The wall ring's wallet floor: a wall segment is 100 credits, and the
-/// ring spends dozens of them one production cycle at a time. The floor
+/// ring spends them endpoint-first — one issued segment closes a whole
+/// `GuardRange` run through the engine's autofill, and the interiors it
+/// filled cost no production at all. The floor
 /// sits just under a tank's price, not above it: a war economy's unit
 /// queues pin the wallet below their next item's cost between ore dumps
 /// (the `gun_hold` observation), so a 1500 floor meant the ring never
@@ -10721,9 +10723,12 @@ impl SuperAi {
 
     /// The next ring cell the wall placement should issue into, walking the
     /// targets first the standing superweapons, then the construction yards
-    /// (home and outpost), then the refineries — the pieces an early raider
-    /// values most — and retiring every target whose ring is spent (every
-    /// cell holds a wall, or was tried and refused) into [`Self::walled`].
+    /// (home and outpost) — and retiring every target whose ring is spent
+    /// (every cell holds a wall, or was tried and refused) into
+    /// [`Self::walled`]. The refineries left the roster after a playtest
+    /// ring walled its own refinery in: a ring around a refinery cuts its
+    /// dock off from the ore, so the harvesters starve behind the AI's own
+    /// wall — the same reason a yard ring never closes.
     /// A ring walk reads the live overlay grid, so cells already carrying a
     /// wall segment are skipped without spending a tried-cell mark or a
     /// placement strike on them. A target also owes one segment back for
@@ -10737,6 +10742,23 @@ impl SuperAi {
     /// paces the type, and a ring the auto-fill completed in the meantime
     /// answers `None`, which the caller answers by canceling the segment
     /// instead of wedging the one placement slot.
+    ///
+    /// Every served candidate passes the enclosure gate
+    /// ([`wall_cell_keeps_reach`]): the path grid already holds every wall
+    /// placed so far, so each next cell is checked against the ring as it
+    /// currently stands — plus the run its placement would autofill, which
+    /// the grid would only learn at the frame tail — and the first cell
+    /// whose run would complete an enclosure (cut the building's exits off
+    /// from the open ground) is refused and spent in [`Self::wall_cells`].
+    /// That leaves a gap exactly where the ring would have closed, and
+    /// because refused cells are spent, the ring retires with its gap
+    /// intact instead of retrying forever. The rebuild answers ahead of
+    /// this gate, but a rebuild cell whose run would also complete the
+    /// enclosure is refused too: it falls through as if not found and
+    /// leaves the book, so the fresh pick below spends it instead of this
+    /// answer re-firing every tick. The gate is read-only on the sim and
+    /// fails open — an answer the map cannot give keeps the cell (the
+    /// [`zones_connected`] discipline).
     fn wall_next_cell(
         &mut self,
         sim: &vera20k_core::sim::world::Simulation,
@@ -10758,8 +10780,9 @@ impl SuperAi {
         let wall_ty = opening.wall.and_then(|name| rules.object(name));
         // The target roster (B1): every standing structure of the priority
         // types — both superweapons, every construction yard (the home and
-        // the outpost's), every refinery — collected in the substrate
-        // order's determinism discipline.
+        // the outpost's) — collected in the substrate order's determinism
+        // discipline. No refinery: a ring around one cuts its dock off
+        // from the ore (the playtest ring the roster walk walled in).
         let mut targets: Vec<(u64, (i16, i16, i16, i16), u16, u16)> = Vec::new();
         // The defense persona's fort targets (D2-B): the protected
         // objective's structures ring and rebuild through the same ledger,
@@ -10798,7 +10821,6 @@ impl SuperAi {
             opening.super_weapon_building,
             opening.second_super_weapon_building,
             opening.construction_yard,
-            opening.refinery,
         ] {
             let Some(ty) = rules.object(name) else {
                 continue;
@@ -10829,6 +10851,18 @@ impl SuperAi {
                 .filter(|&(x, y)| x >= 0 && y >= 0)
                 .map(|(x, y)| (x as u16, y as u16))
                 .collect();
+            // Endpoint-first order: the engine's autofill closes the cells
+            // between two same-owner wall pieces in the cardinal directions
+            // only, up to the wall's `GuardRange`
+            // (`src/sim/production/wall_placement.rs`), so the chunk
+            // endpoints queue ahead of their interiors and one issued
+            // segment closes a whole run.
+            let guard_range = wall_ty
+                .and_then(|ty| ty.guard_range)
+                .map(|r| r.to_num::<i32>())
+                .unwrap_or(0)
+                .max(1) as usize;
+            let ring = wall_ring_order(&ring, guard_range);
             // The placed-cell memory (B1): every ring cell seen carrying a
             // wall — own strikes that landed and rings a map or auto-fill
             // completed — enters [`Self::wall_built`] here, ahead of the
@@ -10849,7 +10883,14 @@ impl SuperAi {
                 .iter()
                 .find(|&cell| self.wall_built.contains(cell) && !holds_wall(*cell))
             {
-                return Some(cell);
+                if wall_cell_keeps_reach(sim, rules, overlays, wall_ty, self.house, id, cell) {
+                    return Some(cell);
+                }
+                // A rebuild that would itself complete the enclosure is
+                // refused: fall through as if not found and drop the book
+                // entry, so the fresh pick below spends the cell instead of
+                // this answer re-firing every tick.
+                self.wall_built.remove(&cell);
             }
             if self.walled.contains(&id) {
                 continue;
@@ -10880,6 +10921,15 @@ impl SuperAi {
                         cell.1,
                     )
                 }) {
+                    self.wall_cells.insert(cell);
+                    continue;
+                }
+                // The enclosure gate: a cell whose run would cut the
+                // target off is spent — the candidate alone, never the
+                // preview's cells, which belong to other candidates' runs
+                // — and the walk moves on; the gap stays where the ring
+                // would have closed.
+                if !wall_cell_keeps_reach(sim, rules, overlays, wall_ty, self.house, id, cell) {
                     self.wall_cells.insert(cell);
                     continue;
                 }
@@ -20856,6 +20906,106 @@ fn wall_ring_cells(bounds: (i16, i16, i16, i16)) -> Vec<(i16, i16)> {
     cells
 }
 
+/// The ring's serving order, endpoint-first: the engine's wall autofill
+/// (`src/sim/production/wall_placement.rs`, `MapClass @ 0x00588750`) fills
+/// the cells between a just-placed piece and the nearest same-type
+/// same-owner wall piece in each of the four cardinal directions only, up
+/// to the wall's `GuardRange` cells — diagonals are not filled. So the
+/// order keeps the anchors — the four corners plus every
+/// `guard_range`-th cell along an edge, clockwise — ahead of the interior
+/// cells: one issued segment per run closes it through the autofill, and
+/// the interiors are still visited afterwards (a refused anchor never
+/// drops its run), by which time autofill has usually filled them. A
+/// `guard_range` under one reads as one, which degenerates to the plain
+/// clockwise walk. The order is a permutation of `ring`.
+fn wall_ring_order(ring: &[(u16, u16)], guard_range: usize) -> Vec<(u16, u16)> {
+    if ring.len() < 3 {
+        return ring.to_vec();
+    }
+    let guard_range = guard_range.max(1);
+    // A corner changes the walk's step direction, and [`wall_ring_cells`]
+    // walks the perimeter clockwise, so the direction changes are the
+    // corners.
+    let is_corner = |i: usize| -> bool {
+        let prev = if i == 0 { ring.len() - 1 } else { i - 1 };
+        let next = (i + 1) % ring.len();
+        let step_in = (
+            i32::from(ring[i].0) - i32::from(ring[prev].0),
+            i32::from(ring[i].1) - i32::from(ring[prev].1),
+        );
+        let step_out = (
+            i32::from(ring[next].0) - i32::from(ring[i].0),
+            i32::from(ring[next].1) - i32::from(ring[i].1),
+        );
+        step_in != step_out
+    };
+    let mut anchors = Vec::new();
+    let mut interiors = Vec::new();
+    let mut step = 0usize;
+    for (i, &cell) in ring.iter().enumerate() {
+        if is_corner(i) {
+            step = 0;
+            anchors.push(cell);
+        } else {
+            step += 1;
+            if step % guard_range == 0 {
+                anchors.push(cell);
+            } else {
+                interiors.push(cell);
+            }
+        }
+    }
+    anchors.extend(interiors);
+    anchors
+}
+
+/// The enclosure gate for one candidate ring cell of target `id`: true
+/// when the cell may be served. The read checks the whole run the
+/// placement would add, not just the candidate: the engine's autofill
+/// closes up to `GuardRange` cardinal cells per placement
+/// ([`vera20k_core::sim::production::wall_placement::wall_autofill_preview`])
+/// and the path grid republishes only at the frame tail, so no later read
+/// would ever see the filled run — laid straight across the gap it would
+/// seal the building without any check passing over it. The core read
+/// answers by reach area — it floods outward from the exits (and a
+/// refinery's dock pad) with every pending wall cell blocked and reports
+/// whether the pocket still opens onto real ground (96 distinct cells),
+/// which is why no single outside cell is passed: a guessed one would
+/// refuse a whole base side facing a cliff, or bless an alley that leads
+/// nowhere. A fort anchor ([`DEFENSE_FORT_WALL_KEY`], no structure behind
+/// its one-cell decorative ring) keeps its unconditional walk. An answer
+/// the map cannot give (`None`: no path grid, or the building unknown)
+/// keeps the cell — the same fail-open [`zones_connected`] documents.
+/// Read-only on the sim; the grid already holds every wall placed so
+/// far, so each candidate is checked against the ring as it currently
+/// stands, plus the run it would lay.
+fn wall_cell_keeps_reach(
+    sim: &vera20k_core::sim::world::Simulation,
+    rules: &vera20k_core::rules::ruleset::RuleSet,
+    overlays: &vera20k_core::rules::overlay_types::OverlayTypeRegistry,
+    wall_ty: Option<&vera20k_core::rules::object_type::ObjectType>,
+    house: InternedId,
+    id: u64,
+    cell: (u16, u16),
+) -> bool {
+    if id & DEFENSE_FORT_WALL_KEY != 0 {
+        return true;
+    }
+    // The candidate plus the run its placement would autofill.
+    let mut pending = vec![cell];
+    if let Some(ty) = wall_ty {
+        pending.extend(vera20k_core::sim::production::wall_placement::wall_autofill_preview(
+            sim, rules, overlays, ty, cell, house,
+        ));
+    }
+    match vera20k_core::sim::docking::building_dock::wall_keeps_building_reachable(
+        sim, rules, id, &pending,
+    ) {
+        Some(reachable) => reachable,
+        None => true,
+    }
+}
+
 /// The house's standing structures as inclusive foundation rectangles
 /// `(left, top, right, bottom)` in map cells — one pass over the entity
 /// set, built once per scan and never per candidate cell (a ring walk
@@ -22523,7 +22673,7 @@ mod tests {
         lieutenant_engage_radius, lieutenant_target_rank, nearest_connected_target, rally_anchor,
         queue_category_busy,
         spy_infiltration_rank, takeover_abandon_due, tech_bank_short, wall_ring_cells,
-        within_wave_path,
+        wall_ring_order, within_wave_path,
     };
     use vera20k_core::sim::intern::InternedId;
     use vera20k_core::sim::runtime::SimRuntime;
@@ -23265,6 +23415,63 @@ mod tests {
         assert_eq!(ring[0], (-1, -1));
         assert_eq!(ring[4], (3, -1));
         assert_eq!(ring[13], (-1, 0));
+    }
+
+    /// The endpoint-first serving order: on the same 3x2 foundation's
+    /// 14-cell ring at `GuardRange=5`, every cell is still visited exactly
+    /// once, the corners — whose edges are too short for a mid-edge
+    /// anchor at this range — lead the order, and the top edge's middle
+    /// trails both of its chunk's endpoints — the two segments the walk
+    /// issues first let the engine's autofill close the run behind them,
+    /// so the interiors cost no production.
+    #[test]
+    fn wall_ring_order_puts_each_edge_anchor_before_its_interior() {
+        // The clockwise fixture shifted onto positive ground, so the cells
+        // survive the walk's u16 absolute cast.
+        let ring: Vec<(u16, u16)> = wall_ring_cells((2, 2, 4, 3))
+            .into_iter()
+            .map(|(x, y)| (x as u16, y as u16))
+            .collect();
+        assert_eq!(ring.len(), 14, "the 3x2 fixture ring");
+        let ordered = wall_ring_order(&ring, 5);
+        assert_eq!(ordered.len(), ring.len(), "every cell is still visited");
+        let mut sorted = ordered.clone();
+        sorted.sort_unstable();
+        let mut ring_sorted = ring.clone();
+        ring_sorted.sort_unstable();
+        assert_eq!(sorted, ring_sorted, "the order is a permutation");
+        let position = |cell: (u16, u16)| {
+            ordered
+                .iter()
+                .position(|&c| c == cell)
+                .expect("every ring cell is served")
+        };
+        let corners = [(1u16, 1u16), (5, 1), (5, 4), (1, 4)];
+        let last_corner = corners.iter().copied().map(position).max().unwrap();
+        // The interiors: every ring cell that is not a corner — no edge of
+        // this fixture spans 5 interior cells, so the anchors are exactly
+        // the corners.
+        let interiors = [
+            (2u16, 1u16),
+            (3, 1),
+            (4, 1),
+            (5, 2),
+            (5, 3),
+            (4, 4),
+            (3, 4),
+            (2, 4),
+            (1, 3),
+            (1, 2),
+        ];
+        let first_interior = interiors.iter().copied().map(position).min().unwrap();
+        assert!(
+            last_corner < first_interior,
+            "corners and edge anchors lead, interiors trail"
+        );
+        // The top edge's 5-cell run: its middle trails both endpoints of
+        // its chunk — the autofill closes it behind them.
+        assert!(position((3, 1)) > position((1, 1)));
+        assert!(position((3, 1)) > position((5, 1)));
     }
 
     /// A retail XMP03T4 Battle as the Super AI plays it in the bench: the
@@ -29396,12 +29603,15 @@ mod tests {
         assert_eq!(ai.psychic_alarm_focus(&sim, &rules), None);
     }
 
-    /// The wall roster (B1): the walk serves the outpost yard's and the
-    /// refinery's own rings after the home yard's, and every roster target
-    /// retires when its ring is spent.
+    /// The wall roster (B1): the walk serves the home and outpost yards'
+    /// own rings and every roster target retires when its ring is spent —
+    /// and the refineries are not roster targets at all: a ring around a
+    /// refinery cuts its dock off from the ore (the playtest ring that
+    /// walled its own refinery in), so no refinery ring cell is ever
+    /// served.
     #[test]
     #[ignore = "slow; retail; loads a retail map"]
-    fn wall_targets_walk_the_outpost_yard_and_the_refinery() {
+    fn wall_targets_skip_the_refinery_and_walk_the_yards() {
         let (mut scenario, ai_house, _enemy) = pacific_bridge_battle();
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         scenario.apply_super_ai_tier(ai_house, SuperAiDifficulty::Fair);
@@ -29441,11 +29651,16 @@ mod tests {
             served.push(cell);
             assert!(served.len() < 500, "the roster walk must terminate");
         }
-        for id in yard_ids.iter().chain(refinery_ids.iter()) {
+        for id in &yard_ids {
             assert!(ai.walled.contains(id), "every roster target retires");
         }
-        // The refinery's and the outpost yard's own perimeters appear in
-        // the served set — the walk reached past the home yard.
+        assert!(
+            refinery_ids.iter().all(|id| !ai.walled.contains(id)),
+            "the refinery is not a roster target, so it never retires"
+        );
+        // The yards' own perimeters appear in the served set — the walk
+        // reached past the home yard — while the refinery's perimeter
+        // never does: the roster walk left its dock facing the ore.
         let sim = scenario.sim();
         for id in refinery_ids.iter().chain(yard_ids.iter()) {
             let Some(entity) = sim.entities().get(*id) else {
@@ -29462,11 +29677,17 @@ mod tests {
                     .filter(|&(x, y)| x >= 0 && y >= 0)
                     .map(|(x, y)| (x as u16, y as u16))
                     .collect();
-            let name = sim.interner().resolve(entity.type_ref());
-            assert!(
-                served.iter().any(|cell| ring.contains(cell)),
-                "the walk served {name}'s ring"
-            );
+            if refinery_ids.contains(id) {
+                assert!(
+                    served.iter().all(|cell| !ring.contains(cell)),
+                    "the walk never serves a refinery's ring cell"
+                );
+            } else {
+                assert!(
+                    served.iter().any(|cell| ring.contains(cell)),
+                    "the walk served the yard's ring"
+                );
+            }
         }
     }
 
@@ -29663,6 +29884,87 @@ mod tests {
             ai.wall_next_cell(scenario.sim(), rules, opening, overlays, false),
             Some(placed),
             "the fallen placed cell is served past retirement"
+        );
+    }
+
+    /// The enclosure gate end to end: the yard's ring walk serves and
+    /// places every ring cell whose placement (with the run the autofill
+    /// would add) keeps the exits reachable, refuses the one cell that
+    /// would seal the building, and retires with the gap intact — the
+    /// core read still answers the yard reachable from open ground. The
+    /// grid publishes at the frame tail, so each placement republishes
+    /// through `rebuild_dynamic_navigation`, the way the core's docking
+    /// tests do; the engine-shaped placement tail stamps the wall owner
+    /// too, which is what the autofill preview scans for.
+    #[test]
+    fn wall_walk_leaves_the_yard_reachable() {
+        let (mut sim, rules, overlays, ai_house, _enemy) = defense_fort_world();
+        let ai_owner = sim.interner().resolve(ai_house).to_string();
+        let yard_id = sim
+            .spawn_object_at_height("GACNST", &ai_owner, 10, 10, 0, 0, &rules)
+            .expect("the fixture cell admits the yard");
+        let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
+        let opening = OPENINGS
+            .iter()
+            .find(|opening| opening.construction_yard == "GACNST")
+            .expect("the Allied opening");
+        let wall_ty = rules.object("GAWALL").expect("the fixture wall type");
+        let wall_id = (0..=u8::MAX)
+            .find(|&id| overlays.flags(id).is_some_and(|flags| flags.wall))
+            .expect("the fixture overlay table carries a wall");
+        let bounds = rules
+            .object("GACNST")
+            .expect("the fixture yard type")
+            .foundation
+            .cell_bounds();
+        let (rx, ry) = {
+            let entity = sim.entities().get(yard_id).expect("the yard");
+            (entity.position.rx(), entity.position.ry())
+        };
+        let ring: std::collections::HashSet<(u16, u16)> = wall_ring_cells(bounds)
+            .into_iter()
+            .map(|(dx, dy)| (rx as i16 + dx, ry as i16 + dy))
+            .filter(|&(x, y)| x >= 0 && y >= 0)
+            .map(|(x, y)| (x as u16, y as u16))
+            .collect();
+
+        // The engine's placement tail, per answered cell: the piece plus
+        // its autofill run, the owner stamps, then the navigation publish
+        // the frame would do.
+        let mut placed: Vec<(u16, u16)> = Vec::new();
+        while let Some(cell) = ai.wall_next_cell(&sim, &rules, opening, &overlays, false) {
+            assert!(ring.contains(&cell), "the walk serves the yard's ring");
+            let run = vera20k_core::sim::production::wall_placement::wall_autofill_preview(
+                &sim, &rules, &overlays, wall_ty, cell, ai_house,
+            );
+            for placed_cell in std::iter::once(cell).chain(run) {
+                sim.place_overlay_for_test(placed_cell, wall_id, 0, &overlays);
+                sim.overlay_cell_mut_for_test(placed_cell.0, placed_cell.1).wall_owner =
+                    Some(ai_house);
+            }
+            assert!(sim.rebuild_dynamic_navigation(&rules));
+            placed.push(cell);
+            assert!(placed.len() < 200, "the yard ring walk must terminate");
+        }
+        // (1) The ring never closed: the sealing cell was refused and
+        // spent, so at least one ring cell stands open.
+        let gap: Vec<&(u16, u16)> = ring.iter().filter(|cell| !placed.contains(cell)).collect();
+        assert!(
+            !gap.is_empty(),
+            "the walk left a gap: {placed:?} covers the whole ring"
+        );
+        assert!(
+            ai.walled.contains(&yard_id),
+            "the ring retires with its gap intact"
+        );
+        // (2) The gap keeps the yard reachable: the empty-slice read (the
+        // grid as it stands) still answers open ground from the exits.
+        assert_eq!(
+            vera20k_core::sim::docking::building_dock::wall_keeps_building_reachable(
+                &sim, &rules, yard_id, &[],
+            ),
+            Some(true),
+            "the gap keeps the yard reachable from open ground"
         );
     }
 
