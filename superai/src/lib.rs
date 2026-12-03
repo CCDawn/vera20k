@@ -26325,8 +26325,7 @@ mod tests {
                 .strength;
             let entity = runtime
                 .simulation
-                .entities_mut_for_test()
-                .get_mut(refinery)
+                .entity_mut_for_test(refinery)
                 .expect("the spawned refinery");
             entity.health.set_for_test(strength / 2);
         }
@@ -26336,7 +26335,7 @@ mod tests {
                 .entities()
                 .get(refinery)
                 .expect("the spawned refinery")
-                .repairing
+                .building.repairing
                 .is_on(),
             "setup: the damaged refinery repairs for nobody yet"
         );
@@ -27788,7 +27787,7 @@ mod tests {
         sim.spawn_object_at_height("ENGINEER", &enemy_owner, 17, 14, 0, 0, &rules)
             .expect("the fixture cell admits the production Infantry constructor");
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
 
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         ai.enable_defense_personality(super::DefenseStance::IndependentZone);
@@ -27923,7 +27922,7 @@ mod tests {
             .economy_mut_for_test()
             .add_credits(99999);
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
 
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         ai.enable_defense_personality(super::DefenseStance::IndependentZone);
@@ -27973,7 +27972,7 @@ mod tests {
             .economy_mut_for_test()
             .add_credits(99999);
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
 
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         ai.enable_defense_personality(super::DefenseStance::IndependentZone);
@@ -28004,7 +28003,7 @@ mod tests {
             .spawn_object_at_height("MTNK", &ai_owner, 17, 14, 0, 0, &rules)
             .expect("the fixture cell admits the tank");
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
 
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         ai.enable_defense_personality(super::DefenseStance::IndependentZone);
@@ -28053,7 +28052,7 @@ mod tests {
             .spawn_object_at_height("MTNK", &ai_owner, 17, 14, 0, 0, &rules)
             .expect("the fixture cell admits the tank");
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         ai.enable_defense_personality(super::DefenseStance::IndependentZone);
         ai.defense
@@ -28065,8 +28064,7 @@ mod tests {
         // 300 of 1000).
         runtime
             .simulation
-            .entities_mut_for_test()
-            .get_mut(tank)
+            .entity_mut_for_test(tank)
             .expect("the tank stands")
             .health
             .set_for_test(30);
@@ -28100,8 +28098,7 @@ mod tests {
         // hand — the test drives the rotation, not the clock.
         runtime
             .simulation
-            .entities_mut_for_test()
-            .get_mut(tank)
+            .entity_mut_for_test(tank)
             .expect("the tank stands")
             .health
             .set_for_test(95);
@@ -28151,7 +28148,7 @@ mod tests {
             .spawn_object_at_height("TAGUNIT", &enemy_owner, 16, 15, 0, 0, &rules)
             .expect("the fixture cell admits the vehicle");
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
 
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         ai.enable_defense_personality(super::DefenseStance::IndependentZone);
@@ -28254,7 +28251,7 @@ mod tests {
             .spawn_object_at_height("TAGUNIT", &enemy_owner, 16, 15, 0, 0, &rules)
             .expect("the fixture cell admits the vehicle");
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
 
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         ai.enable_defense_personality(super::DefenseStance::IndependentZone);
@@ -28316,7 +28313,7 @@ mod tests {
             .spawn_object_at_height("TAGUNIT", &enemy_owner, 16, 15, 0, 0, &rules)
             .expect("the fixture cell admits the vehicle");
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
 
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         ai.enable_defense_personality(super::DefenseStance::IndependentZone);
@@ -28378,7 +28375,7 @@ mod tests {
         // only the wound can arm the rescue.
         let _ = sim.spawn_object_at_height("TAGUNIT", &enemy_owner, 16, 15, 0, 0, &rules);
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         ai.enable_defense_personality(super::DefenseStance::IndependentZone);
         // Baseline pass: the wound watch latches its snapshot; nothing is
@@ -28395,8 +28392,7 @@ mod tests {
         // The wound: the core drops to half (the tag row reads 1000).
         runtime
             .simulation
-            .entities_mut_for_test()
-            .get_mut(core)
+            .entity_mut_for_test(core)
             .expect("the core stands")
             .health
             .set_for_test(500);
@@ -28438,7 +28434,7 @@ mod tests {
             let _ = sim.spawn_object_at_height("TAGUNIT", &enemy_owner, x, y, 0, 0, &rules);
         }
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
         charge_super_weapon(&mut runtime.simulation, ai_house, "LightningStormSpecial");
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         ai.enable_defense_personality(super::DefenseStance::IndependentZone);
@@ -28507,7 +28503,7 @@ mod tests {
             .economy_mut_for_test()
             .add_credits(99999);
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         ai.enable_defense_personality(super::DefenseStance::IndependentZone);
         // Seed the ledger from the previous pass: two men held the hold,
@@ -28622,7 +28618,7 @@ mod tests {
             .expect("the fixture cell admits the hostile structure");
         sim.attach_object_trigger_tag(theirs, Some("THEIR_TAG"));
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
 
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         ai.enable_defense_personality(super::DefenseStance::IndependentZone);
@@ -28658,7 +28654,7 @@ mod tests {
             .spawn_object_at_height("MTNK", &ai_owner, 17, 14, 0, 0, &rules)
             .expect("the fixture cell admits the pool tank");
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
 
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         ai.enable_defense_personality(super::DefenseStance::IndependentZone);
@@ -28717,7 +28713,7 @@ mod tests {
             .economy_mut_for_test()
             .add_credits(99999);
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
 
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         ai.enable_defense_personality(super::DefenseStance::IndependentZone);
@@ -28777,7 +28773,7 @@ mod tests {
             .spawn_object_at_height("FV", &ai_owner, 10, 11, 0, 0, &rules)
             .expect("the fixture cell admits the AA hull");
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
 
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         ai.enable_defense_personality(super::DefenseStance::IndependentZone);
@@ -28837,7 +28833,7 @@ mod tests {
               [Waypoints]\n0=16014\n";
         let (sim, rules, ai_house, _enemy_house) = defense_world_build("", map_ini);
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
 
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         ai.enable_defense_personality(super::DefenseStance::IndependentZone);
@@ -28925,7 +28921,7 @@ mod tests {
                 .expect("the fixture cell admits the infantry");
         }
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
 
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         ai.enable_defense_personality(super::DefenseStance::IndependentZone);
@@ -29003,8 +28999,7 @@ mod tests {
         // mission the parked units hold.
         use vera20k_core::sim::mission::MissionId;
         for id in [tank, fortress] {
-            sim.entities_mut_for_test()
-                .get_mut(id)
+            sim.entity_mut_for_test(id)
                 .expect("the spawned hull")
                 .mission
                 .set_current_for_test(MissionId::NONE, 0);
@@ -29320,15 +29315,14 @@ mod tests {
             let tank = sim
                 .spawn_object_at_height("MTNK", &owner, x, y, 0, 0, &rules)
                 .expect("the fixture cell admits the wedged tank");
-            sim.entities_mut_for_test()
-                .get_mut(tank)
+            sim.entity_mut_for_test(tank)
                 .expect("the wedged tank")
                 .navigation
                 .set_nav_com_for_test(Some(NavTargetRef::cell(x, y)));
             wedged.push(tank);
         }
         let mut runtime = SimRuntime::from_simulation(sim);
-        runtime.resources = vera20k_core::sim::runtime::SimResources::new(rules);
+        runtime.resources = std::sync::Arc::new(vera20k_core::sim::runtime::SimResources::new(rules));
 
         let mut ai = SuperAi::new(ai_house, SuperAiDifficulty::Fair);
         // The wave mid-march: every tank is a member and already marched,
@@ -29390,7 +29384,7 @@ mod tests {
         assert_eq!(ai.psychic_alarm_focus(&sim, &rules), Some((2, 2)));
 
         // The same walker beyond every sensor radius: the read is quiet.
-        sim.entities_mut_for_test().get_mut(tank).unwrap().position =
+        sim.entity_mut_for_test(tank).unwrap().position =
             vera20k_core::sim::movement::ground_pose::Position::new(
                 40,
                 40,
@@ -29527,8 +29521,7 @@ mod tests {
         scenario
             .runtime
             .simulation
-            .entities_mut_for_test()
-            .get_mut(drainer_near)
+            .entity_mut_for_test(drainer_near)
             .unwrap()
             .drain
             .set_target_for_test(Some(plant_near));
@@ -29542,8 +29535,7 @@ mod tests {
         scenario
             .runtime
             .simulation
-            .entities_mut_for_test()
-            .get_mut(drainer_far)
+            .entity_mut_for_test(drainer_far)
             .unwrap()
             .drain
             .set_target_for_test(Some(plant_far));
@@ -29862,7 +29854,7 @@ mod tests {
                 ty,
                 home,
                 house,
-                Some(owner),
+                Some(owner.as_str()),
                 radius,
             ),
             None,
